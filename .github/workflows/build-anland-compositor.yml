@@ -1,0 +1,779 @@
+name: 构建单个 Anland 合成器软件包
+
+on:
+  workflow_call:
+    inputs:
+      compositor:
+        description: 合成器名称（niri、hyprland、mango、denial）
+        required: true
+        type: string
+      display_name:
+        description: 用于日志和任务标题的显示名称（如 Niri、Hyprland）
+        required: true
+        type: string
+      target:
+        description: 构建目标（all 或单个发行版）
+        required: false
+        type: string
+        default: all
+      anland_repo:
+        description: Anland 源码仓库地址
+        required: false
+        type: string
+        default: https://github.com/SuperTurtleDev/anland.git
+      anland_ref:
+        description: Anland 源码分支、标签或提交
+        required: false
+        type: string
+        default: legacy
+      publish_cnb:
+        description: 同步发布到 CNB 国内镜像
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      CNB_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 解析 Anland ${{ inputs.display_name }} 源码版本
+    runs-on: ubuntu-26.04
+    outputs:
+      anland_commit: ${{ steps.resolve.outputs.anland_commit }}
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - name: 生成构建矩阵
+        id: targets
+        env:
+          COMPOSITOR: ${{ inputs.compositor }}
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          BUILD_TARGET_INPUT: ${{ inputs.target || 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$COMPOSITOR" in
+            niri|hyprland|mango|denial) ;;
+            *) echo "不支持的合成器：$COMPOSITOR" >&2; exit 1 ;;
+          esac
+          case "$BUILD_TARGET_INPUT" in
+            all) targets='["ubuntu2604","debian13","fedora43","fedora44","fedora45","arch"]' ;;
+            ubuntu2604|debian13|fedora43|fedora44|fedora45|arch) targets="[\"$BUILD_TARGET_INPUT\"]" ;;
+            *) echo "不支持的 ${DISPLAY_NAME} 构建目标：$BUILD_TARGET_INPUT" >&2; exit 1 ;;
+          esac
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "${DISPLAY_NAME} 构建目标：$targets"
+
+      - name: 要求从 main 分支触发
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_NAME" != main ]; then
+            echo "此工作流必须从 main 分支触发。" >&2
+            exit 1
+          fi
+
+      - name: 将请求的源解析为单个提交并检查构建配方
+        id: resolve
+        env:
+          COMPOSITOR: ${{ inputs.compositor }}
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          ANLAND_REPO: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
+          ANLAND_REF: ${{ inputs.anland_ref || 'legacy' }}
+          BUILD_TARGETS: ${{ steps.targets.outputs.targets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$(mktemp -d)/anland"
+          trap 'rm -rf "${source_dir%/anland}"' EXIT
+          git init --quiet "$source_dir"
+          git -C "$source_dir" remote add origin "$ANLAND_REPO"
+          git -C "$source_dir" fetch --quiet --depth=1 origin "$ANLAND_REF"
+          anland_commit="$(git -C "$source_dir" rev-parse FETCH_HEAD)"
+          git -C "$source_dir" cat-file -e "${anland_commit}^{commit}"
+          # 检查远端提交中的真实文件，避免只在本地存在的新配方进入整组矩阵后才失败。
+          if [[ "$COMPOSITOR" == niri ]]; then
+            python3 - "$source_dir" "$anland_commit" <<'CHECK_NIRI_RECIPES'
+          import json, os, subprocess, sys
+
+          source_dir, commit = sys.argv[1], sys.argv[2]
+          recipe_dirs = {
+              'ubuntu2604': 'Ubuntu2604_v5', 'debian13': 'Debian13_v5',
+              'fedora43': 'Fedora43_v5', 'fedora44': 'Fedora44_v5',
+              'fedora45': 'Fedora45_v5', 'arch': 'Arch_v5',
+          }
+          required = [
+              'CMakeLists.txt',
+              'producers/niri/anland_backend/CMakeLists.txt',
+              'libdisplay_producer/display_producer.h',
+          ]
+          for target in json.loads(os.environ['BUILD_TARGETS']):
+              recipe = 'producers/niri/' + recipe_dirs[target] + '/'
+              required.extend(recipe + name for name in (
+                  'build.sh', 'niri/mod.rs', 'niri.patch', 'smithay.patch',
+                  'startup.sh', 'xwayland.patch',
+              ))
+              if target == 'arch':
+                  required.append(recipe + 'xorg-xwayland.PKGBUILD')
+              else:
+                  required.extend((recipe + 'sources.json', 'producers/common/latest-source.sh'))
+              if target.startswith('fedora'):
+                  required.append('producers/common/fedora-latest-srpm.sh')
+          missing = []
+          for name in sorted(set(required)):
+              res = subprocess.run(
+                  ['git', '-C', source_dir, 'cat-file', '-e', f'{commit}:{name}'],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              )
+              if res.returncode != 0:
+                  missing.append(name)
+          if missing:
+              print('所选 Anland 提交缺少 Niri 构建输入：', file=sys.stderr)
+              print('\n'.join('  ' + name for name in missing), file=sys.stderr)
+              raise SystemExit('请先将对应源码及共享文件推送到所选 Anland ref。')
+          CHECK_NIRI_RECIPES
+          else
+            while IFS= read -r target; do
+              case "$target" in
+                ubuntu2604) recipe=Ubuntu2604_v5 ;;
+                debian13) recipe=Debian13_v5 ;;
+                fedora43) recipe=Fedora43_v5 ;;
+                fedora44) recipe=Fedora44_v5 ;;
+                fedora45) recipe=Fedora45_v5 ;;
+                arch) recipe=Arch_v5 ;;
+                *) echo "不支持的构建目标：$target" >&2; exit 1 ;;
+              esac
+              required=("producers/$COMPOSITOR/$recipe/build.sh" producers/common/latest-source.sh)
+              if [[ $target == fedora* ]]; then
+                required+=(producers/common/fedora-latest-srpm.sh)
+              fi
+              for path in "${required[@]}"; do
+                git -C "$source_dir" cat-file -e "$anland_commit:$path" || {
+                  echo "所选 Anland 提交缺少 $path；请先推送构建配方及共享文件或选择包含它们的 ref。" >&2
+                  exit 1
+                }
+              done
+            done < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["BUILD_TARGETS"])))')
+          fi
+          echo "anland_commit=$anland_commit" >> "$GITHUB_OUTPUT"
+          echo "已将 $ANLAND_REPO @ $ANLAND_REF 解析为 $anland_commit"
+
+  build:
+    name: 构建 ${{ inputs.display_name }} / ${{ matrix.target }} ARM64 软件包
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
+    env:
+      COMPOSITOR: ${{ inputs.compositor }}
+      BUILD_TARGET: ${{ matrix.target }}
+      ANLAND_REPO: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
+      ANLAND_COMMIT: ${{ needs.prepare.outputs.anland_commit }}
+      OUTPUT_DIR: .compositor-package-build/${{ inputs.compositor }}/${{ matrix.target }}
+    steps:
+      - name: 检出构建脚本
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: 解析构建目标
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$COMPOSITOR" in
+            niri|hyprland|mango|denial) ;;
+            *) echo "Unsupported compositor: $COMPOSITOR" >&2; exit 1 ;;
+          esac
+          case "$BUILD_TARGET" in
+            ubuntu2604) image=ubuntu:26.04; recipe=Ubuntu2604_v5; asset_arch=arm64 ;;
+            debian13) image=debian:trixie; recipe=Debian13_v5; asset_arch=arm64 ;;
+            fedora43) image=fedora:43; recipe=Fedora43_v5; asset_arch=aarch64 ;;
+            fedora44) image=fedora:44; recipe=Fedora44_v5; asset_arch=aarch64 ;;
+            fedora45) image=fedora:45; recipe=Fedora45_v5; asset_arch=aarch64 ;;
+            arch) image=ogarcia/archlinux:latest; recipe=Arch_v5; asset_arch=aarch64 ;;
+            *) echo "Unsupported target: $BUILD_TARGET" >&2; exit 1 ;;
+          esac
+          {
+            echo "image=$image"
+            echo "recipe=$recipe"
+            echo "asset_arch=$asset_arch"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 在对应的发行版中构建并校验软件包
+        env:
+          DISTRO_IMAGE: ${{ steps.target.outputs.image }}
+          RECIPE: ${{ steps.target.outputs.recipe }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUTPUT_DIR"
+          output_dir=$(cd -- "$OUTPUT_DIR" && pwd -P)
+          # Refuse accidental reuse of a previous run's successful outputs.
+          if [[ -n $(find "$output_dir" -mindepth 1 -print -quit) ]]; then
+            echo "Build output must be empty: $output_dir" >&2
+            exit 1
+          fi
+
+          docker run --rm -i --platform linux/arm64 \
+            -e COMPOSITOR -e BUILD_TARGET -e ANLAND_REPO -e ANLAND_COMMIT \
+            -e RECIPE -e JOBS="${JOBS:-4}" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -v "$output_dir:/build" \
+            -v "$PWD/scripts/retry-apt-update.sh:/run/retry-apt-update.sh:ro" \
+            "$DISTRO_IMAGE" bash -s <<'ANLAND_BUILD'
+          # Called as root in a disposable native ARM64 distribution container.
+          set -euo pipefail
+          [[ $(uname -m) == aarch64 ]] || { echo 'Native aarch64 container required' >&2; exit 1; }
+          case "$BUILD_TARGET" in
+              ubuntu2604|debian13)
+                  source /run/retry-apt-update.sh
+                  retry_apt_update
+                  apt-get install -y --no-install-recommends git ca-certificates sudo python3 \
+                      build-essential devscripts dpkg-dev debhelper fakeroot quilt patch \
+                      cmake meson ninja-build pkgconf ccache curl xz-utils unzip zip file binutils
+                  for sources in /etc/apt/sources.list.d/*.sources; do
+                      [[ -f $sources ]] || continue
+                      sed -i 's/^Types: deb$/Types: deb deb-src/' "$sources"
+                  done
+                  if [[ $BUILD_TARGET == debian13 ]]; then
+                      # Debian Hyprland's source/runtime ABI set lives in trixie-backports.
+                      # Other producers can also use current source packages from it.
+                      cat > /etc/apt/sources.list.d/anland-ci-backports.sources <<'SOURCES'
+          Types: deb deb-src
+          URIs: http://deb.debian.org/debian
+          Suites: trixie-backports
+          Components: main
+          Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+          SOURCES
+                  fi
+                  retry_apt_update
+                  ;;
+              fedora43|fedora44|fedora45)
+                  dnf install -y --setopt=install_weak_deps=False \
+                      git ca-certificates sudo python3 rpm-build rpmdevtools findutils \
+                      util-linux tar xz which shadow-utils
+                  ;;
+              arch)
+                  pacman -Syu --noconfirm
+                  pacman -S --noconfirm --needed base-devel git ca-certificates sudo python
+                  ;;
+          esac
+
+          useradd -m -s /bin/bash anland
+          # The upstream recipes install build dependencies through sudo. This permission
+          # exists only inside this fresh, disposable build container.
+          printf 'anland ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/anland-ci
+          chmod 0440 /etc/sudoers.d/anland-ci
+          if [[ $BUILD_TARGET == arch ]]; then
+              printf '\nPACMAN_AUTH=(sudo)\n' >> /etc/makepkg.conf
+          fi
+          git init --quiet /tmp/anland
+          git -C /tmp/anland remote add origin "$ANLAND_REPO"
+          git -C /tmp/anland fetch --quiet --depth=1 origin "$ANLAND_COMMIT"
+          git -C /tmp/anland checkout --quiet --detach FETCH_HEAD
+          [[ $(git -C /tmp/anland rev-parse HEAD) == "$ANLAND_COMMIT" ]] || { echo 'Source commit mismatch' >&2; exit 1; }
+          recipe_dir="/tmp/anland/producers/$COMPOSITOR/$RECIPE"
+          test -f "$recipe_dir/build.sh" || {
+              echo "The selected Anland commit lacks producers/$COMPOSITOR/$RECIPE/build.sh; publish the local recipes and choose a ref containing them." >&2
+              exit 1
+          }
+
+          if [[ $COMPOSITOR == hyprland && $BUILD_TARGET == debian13 ]]; then
+              # This particular upstream recipe does not bootstrap dependencies itself.
+              apt-get build-dep -y --no-install-recommends -t trixie-backports \
+                  hyprutils hyprlang hyprgraphics aquamarine hyprland
+              apt-get build-dep -y --no-install-recommends xwayland
+              apt-get install -y --no-install-recommends cpio gettext xxd libpipewire-0.3-dev libglm-dev
+          fi
+          mkdir -p /build/work /build/packages /build/payload
+          chown -R anland:anland /tmp/anland /build
+          export RECIPE_DIR="$recipe_dir" WORKDIR=/build/work ARTIFACTS=/build/packages ARTIFACTS_DIR=/build/packages
+          export ANLAND_WITH_DEPS=1 ANLAND_INSTALL=0 INSTALL=0 BUILD_XWAYLAND=1 ANLAND_STAGE=build
+          export ANLAND_WITH_DE=1 ANLAND_ENGINE_MODE=auto
+          export LANG=C.UTF-8 LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
+          su -m -s /bin/bash anland -c '
+              export HOME=/home/anland
+              cd "$RECIPE_DIR"
+              case "$COMPOSITOR:$BUILD_TARGET" in
+                  niri:arch|denial:*) bash ./build.sh --noconfirm ;;
+                  *) bash ./build.sh ;;
+              esac
+          '
+
+          # Validate complete native runtime package sets before release packaging.
+          set -euo pipefail
+          : "${COMPOSITOR:?COMPOSITOR is required}"
+          : "${BUILD_TARGET:?BUILD_TARGET is required}"
+          : "${RECIPE_DIR:?RECIPE_DIR is required}"
+          output_root=${OUTPUT_ROOT:-/build}
+          mkdir -p "$output_root/payload"
+          case "$BUILD_TARGET" in
+              ubuntu2604|debian13) pattern='*.deb'; native_arch=arm64; xwayland_name=xwayland ;;
+              fedora43|fedora44|fedora45) pattern='*.rpm'; native_arch=aarch64; xwayland_name=xorg-x11-server-Xwayland ;;
+              arch) pattern='*.pkg.tar.*'; native_arch=aarch64; xwayland_name=xorg-xwayland ;;
+              *) echo "Unsupported target: $BUILD_TARGET" >&2; exit 1 ;;
+          esac
+          case "$COMPOSITOR:$BUILD_TARGET" in
+              hyprland:ubuntu2604|hyprland:debian13) main_name=hyprland ;;
+              denial:*) main_name=denial ;;
+              *) main_name=${COMPOSITOR}-anland ;;
+          esac
+          case "$COMPOSITOR:$BUILD_TARGET" in
+              hyprland:ubuntu2604|hyprland:debian13)
+                  required_packages=(hyprland libhyprutils13 libhyprlang2 libhyprgraphics4 libaquamarine15 "$xwayland_name")
+                  [[ $BUILD_TARGET != debian13 ]] || required_packages+=(libinput10 libinput-bin) ;;
+              hyprland:arch) required_packages=(hyprland-anland hyprpm-anland "$xwayland_name") ;;
+              hyprland:fedora43|hyprland:fedora44|hyprland:fedora45) required_packages=(hyprland-anland "$xwayland_name") ;;
+              mango:*) required_packages=(mango-anland "$xwayland_name") ;;
+              # Ubuntu2604 packages Denial through upstream's stage-denial-runtime,
+              # which names the engine and the plugin manager differently; the
+              # other recipes still build the PKGBUILD engine/desktop split.
+              denial:ubuntu2604) required_packages=(denial-flutter-engine denial denial-plugin-manager "$xwayland_name") ;;
+              denial:*) required_packages=(denial-anland-engine denial denial-desktop "$xwayland_name") ;;
+              niri:arch) required_packages=(niri-anland "$xwayland_name") ;;
+              niri:*) required_packages=(niri-anland xwayland-satellite "$xwayland_name") ;;
+              *) echo "Unsupported compositor: $COMPOSITOR" >&2; exit 1 ;;
+          esac
+          main_version=; found_xwayland=false; found_satellite=false
+          declare -A seen_packages=()
+          # Some upstream scripts fix output to recipe/artifacts; Niri Arch fix it
+          # to WORKDIR/packages. Only these explicit finished-package locations are read.
+          while IFS= read -r -d '' package; do
+              case "${package##*/}" in *-debug-*|*-debuginfo-*|*-debugsource-*|*-dbgsym_*|*.src.rpm|*.sig) continue ;; esac
+              case "$BUILD_TARGET" in
+                  ubuntu2604|debian13)
+                      name=$(dpkg-deb -f "$package" Package)
+                      version=$(dpkg-deb -f "$package" Version)
+                      architecture=$(dpkg-deb -f "$package" Architecture)
+                      dpkg-deb --contents "$package" >/dev/null
+                      ;;
+                  fedora43|fedora44|fedora45)
+                      IFS=$'\t' read -r name version architecture < <(rpm -qp --queryformat '%{NAME}\t%{VERSION}\t%{ARCH}\n' "$package")
+                      rpm -qpl "$package" >/dev/null
+                      ;;
+                  arch)
+                      metadata=$(bsdtar -xOf "$package" .PKGINFO)
+                      name=$(sed -n 's/^pkgname = //p' <<< "$metadata")
+                      version=$(sed -n 's/^pkgver = //p' <<< "$metadata")
+                      architecture=$(sed -n 's/^arch = //p' <<< "$metadata")
+                      bsdtar -tf "$package" >/dev/null
+                      ;;
+              esac
+              [[ -n $name && -n $version ]] || { echo "Missing package metadata: $package" >&2; exit 1; }
+              # Native Xwayland source builds can also emit SDK subpackages. Installers
+              # need only the server runtime, matching the KDE package collection policy.
+              case "$name" in xorg-x11-server-Xwayland-devel|xwayland-dev) continue ;; esac
+              [[ $architecture == "$native_arch" ]] || { echo "Wrong architecture $architecture: $package" >&2; exit 1; }
+              case " ${required_packages[*]} " in
+                  *" $name "*) ;;
+                  *) echo "Unexpected $COMPOSITOR runtime package: $name" >&2; exit 1 ;;
+              esac
+              if [[ $COMPOSITOR == niri ]]; then
+                  # The Niri installers accept only this runtime package set. Satellite
+                  # is built with Niri on Debian/Ubuntu/Fedora; Arch uses its repository
+                  # dependency instead of shipping a second satellite package.
+                  # Fedora's Xwayland SRPM may also produce SDK packages, as in KDE's
+                  # distribution builds. The installer needs only its runtime package.
+                  [[ $architecture == "$native_arch" ]] || { echo "Niri runtime must be native ARM64: $name" >&2; exit 1; }
+                  case "$name" in
+                      niri-anland|"$xwayland_name") ;;
+                      xwayland-satellite)
+                          [[ $BUILD_TARGET != arch ]] || { echo "Unexpected Niri Arch package: $name" >&2; exit 1; }
+                          found_satellite=true
+                          ;;
+                      *) echo "Unexpected Niri runtime package: $name" >&2; exit 1 ;;
+                  esac
+              fi
+              if [[ -n ${seen_packages[$name]+set} ]]; then
+                  cmp -s "$package" "${seen_packages[$name]}" || { echo "Conflicting duplicate package: $name" >&2; exit 1; }
+                  continue
+              fi
+              seen_packages[$name]=$package
+              if [[ $name == "$main_name" ]]; then
+                  [[ $architecture == "$native_arch" ]] || { echo 'Compositor must be native ARM64' >&2; exit 1; }
+                  main_version=$version
+              fi
+              [[ $name != "$xwayland_name" ]] || found_xwayland=true
+              cp -v "$package" "$output_root"/payload/
+          done < <(find "$output_root"/packages "$output_root"/work/packages "$RECIPE_DIR/artifacts" \
+              -maxdepth 1 -type f -name "$pattern" -print0 2>/dev/null || true)
+          for name in "${required_packages[@]}"; do
+              [[ -n ${seen_packages[$name]+set} ]] || { echo "Missing $COMPOSITOR runtime package: $name" >&2; exit 1; }
+          done
+          [[ -n $main_version ]] || { echo "Missing compositor package: $main_name" >&2; exit 1; }
+          [[ $found_xwayland == true ]] || { echo "Missing patched Xwayland package: $xwayland_name" >&2; exit 1; }
+          if [[ $COMPOSITOR == niri && $BUILD_TARGET != arch ]]; then
+              [[ $found_satellite == true ]] || { echo 'Missing Niri runtime package: xwayland-satellite' >&2; exit 1; }
+          fi
+          main_version=${main_version#*:}
+          case "$BUILD_TARGET" in ubuntu2604|debian13|arch) main_version=${main_version%-*} ;; esac
+          printf '%s\n' "$main_version" > "$output_root"/.version
+          chmod -R a+rX "$output_root"/payload
+          chmod a+r "$output_root"/.version
+          ANLAND_BUILD
+
+      - name: 打包发布资产
+        id: package
+        env:
+          ASSET_ARCH: ${{ steps.target.outputs.asset_arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          output_dir=$OUTPUT_DIR
+          version=$(tr -d '[:space:]' < "$output_dir/.version")
+          case "$version" in ''|*[!A-Za-z0-9.+~_-]*) echo "Invalid package version: $version" >&2; exit 1 ;; esac
+          archive_root="anland-${COMPOSITOR}-packages/$BUILD_TARGET"
+          stage_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/anland-${COMPOSITOR}-archive.XXXXXX")
+          trap 'rm -rf -- "$stage_dir"' EXIT
+          mkdir -p "$stage_dir/$archive_root"
+          cp -a "$output_dir/payload/." "$stage_dir/$archive_root/"
+          version_key=${COMPOSITOR}_version
+          printf 'target=%s\n%s=%s\nbuild_time=%s\nsource_commit=%s\n' \
+              "$BUILD_TARGET" "$version_key" "$version" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$ANLAND_COMMIT" \
+              > "$stage_dir/$archive_root/.anland-${COMPOSITOR}-build-info"
+          asset_dir="$GITHUB_WORKSPACE/.release-assets/$COMPOSITOR/$BUILD_TARGET"
+          mkdir -p "$asset_dir"
+          asset_path="$asset_dir/anland-${COMPOSITOR}-${BUILD_TARGET}-${version}-${ASSET_ARCH}.tar.gz"
+          tar --owner=0 --group=0 --numeric-owner -C "$stage_dir" -czf "$asset_path" "$archive_root"
+          printf 'asset_path=%s\n' "$asset_path" >> "$GITHUB_OUTPUT"
+          printf 'Packaged %s\n' "$asset_path"
+
+      - name: 上传构建归档
+        uses: actions/upload-artifact@v6
+        with:
+          name: anland-${{ inputs.compositor }}-package-${{ matrix.target }}
+          path: ${{ steps.package.outputs.asset_path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: 更新 Anland ${{ inputs.display_name }} 滚动发布
+    needs: [prepare, build]
+    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: anland-${{ inputs.compositor }}-package-release
+      cancel-in-progress: false
+    env:
+      COMPOSITOR: ${{ inputs.compositor }}
+      BUILD_TARGET_INPUT: ${{ inputs.target || 'all' }}
+      ANLAND_REPO: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
+      ANLAND_REF: ${{ inputs.anland_ref || 'legacy' }}
+      ANLAND_COMMIT: ${{ needs.prepare.outputs.anland_commit }}
+      RELEASE_DIR: ${{ github.workspace }}/release-assets
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出发布与安装脚本
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: 确保滚动标签存在
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="anland-${COMPOSITOR}-packages"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "滚动标签 $tag 已存在。"
+          elif git tag "$tag" "$GITHUB_SHA" && git push origin "refs/tags/$tag"; then
+            echo "已创建滚动标签 $tag。"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "滚动标签 $tag 已由并发任务创建。"
+          else
+            echo "无法确认或创建滚动标签 $tag。" >&2
+            exit 1
+          fi
+
+      - name: 下载成功的构建归档
+        uses: actions/download-artifact@v7
+        with:
+          pattern: anland-${{ inputs.compositor }}-package-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: 合并成功包、沿用失败平台并更新发布
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'RELEASE_PACKAGES'
+          """Merge successful native builds into an independent rolling release.
+
+          Missing builds reuse verified assets from the current published manifest. A
+          failed single-target request and a run with no successful builds never publish.
+          """
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          import tempfile
+          from datetime import datetime, timezone
+
+
+          def fail(message):
+              raise SystemExit(message)
+
+
+          def gh(*args, check=True):
+              result = subprocess.run(["gh", *args], text=True, capture_output=True)
+              if check and result.returncode:
+                  fail(result.stderr.strip() or f"gh failed: {args}")
+              return result
+
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+          def read_manifest(path):
+              result = {}
+              for line in path.read_text().splitlines():
+                  if not line or line.startswith("#"):
+                      continue
+                  key, separator, value = line.partition("=")
+                  if not separator or key in result:
+                      fail(f"Invalid or duplicate manifest record: {line}")
+                  result[key] = value
+              return result
+
+
+          def release_packages():
+              compositor = os.environ["COMPOSITOR"]
+              if compositor not in {"niri", "hyprland", "mango", "denial"}:
+                  fail(f"Unsupported compositor: {compositor}")
+              targets = ["ubuntu2604", "debian13", "fedora43", "fedora44", "fedora45", "arch"]
+              selected = os.environ.get("BUILD_TARGET_INPUT", "all")
+              if selected != "all" and selected not in targets:
+                  fail(f"Unsupported target: {selected}")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              source_commit = os.environ["ANLAND_COMMIT"]
+              release_dir = Path(os.environ.get("RELEASE_DIR", "release-assets")).resolve()
+              release_dir.mkdir(parents=True, exist_ok=True)
+              tag = f"anland-{compositor}-packages"
+              manifest_name = f"anland-{compositor}-manifest"
+              bundle_name = "Gold-bug-tui.tar.gz"
+              server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+
+              def asset_pattern(target):
+                  arch = "arm64" if target in {"ubuntu2604", "debian13"} else "aarch64"
+                  return f"anland-{compositor}-{target}-*-{arch}.tar.gz"
+
+              def metadata(path, target, required):
+                  name = f"anland-{compositor}-packages/{target}/.anland-{compositor}-build-info"
+                  try:
+                      with tarfile.open(path, "r:gz") as archive:
+                          entry = archive.getmember(name)
+                          if not entry.isfile() or entry.size > 16384:
+                              fail(f"Invalid build metadata: {path.name}")
+                          stream = archive.extractfile(entry)
+                          records = dict(line.split("=", 1) for line in stream.read().decode().splitlines() if "=" in line)
+                  except (KeyError, tarfile.TarError, UnicodeError, ValueError):
+                      if required:
+                          fail(f"New archive lacks valid build metadata: {path.name}")
+                      return {"build_time": "unknown", "source_commit": "unknown"}
+                  if records.get("target") != target:
+                      fail(f"Archive target mismatch: {path.name}")
+                  if required and (not records.get("build_time") or records.get("source_commit") != source_commit):
+                      fail(f"New archive has missing time or wrong source commit: {path.name}")
+                  return records
+
+              assets = {}
+              info = {}
+              updated = []
+              reused = []
+              for target in targets:
+                  candidates = sorted(release_dir.glob(asset_pattern(target)))
+                  if len(candidates) > 1:
+                      fail(f"Multiple new assets for {target}")
+                  if candidates:
+                      if selected != "all" and target != selected:
+                          fail(f"Single-target run unexpectedly supplied {target}")
+                      path = candidates[0]
+                      info[target] = metadata(path, target, required=True)
+                      assets[target] = path.name
+                      updated.append(target)
+              if selected != "all" and selected not in updated:
+                  fail(f"Selected {selected} build produced no new asset; rolling release was not changed")
+              if not updated:
+                  fail("No successful build assets; rolling release was not changed")
+
+              response = gh("api", f"repos/{repo}/releases/tags/{tag}", check=False)
+              previous = None
+              if response.returncode == 0:
+                  previous = json.loads(response.stdout)
+                  if previous.get("draft") or previous.get("prerelease"):
+                      fail("Refusing to reuse an unpublished or prerelease rolling release")
+              elif "404" not in response.stderr and "Not Found" not in response.stderr:
+                  fail(response.stderr.strip() or "Unable to determine whether the rolling release exists")
+
+              missing = [target for target in targets if target not in assets]
+              if previous and missing:
+                  previous_assets = {entry["name"]: entry for entry in previous["assets"]}
+                  with tempfile.TemporaryDirectory(prefix=f"anland-{compositor}-previous-") as temp:
+                      previous_dir = Path(temp)
+                      manifest = {}
+                      legacy_checksums = None
+                      if manifest_name in previous_assets:
+                          gh("release", "download", tag, "--repo", repo, "--pattern", manifest_name, "--dir", temp)
+                          manifest = read_manifest(previous_dir / manifest_name)
+                          if manifest.get("format") != "1" or manifest.get("release_tag") != tag:
+                              fail("Previous release manifest has an unsupported format/tag")
+                      for target in missing:
+                          asset = manifest.get(target)
+                          # Compatibility with the original Arch-only Niri release.
+                          if not asset:
+                              matches = sorted(name for name in previous_assets if Path(name).match(asset_pattern(target)))
+                              if len(matches) > 1:
+                                  fail(f"Previous release has ambiguous {target} assets")
+                              asset = matches[0] if matches else None
+                          if not asset:
+                              continue
+                          if Path(asset).name != asset or not Path(asset).match(asset_pattern(target)) or asset not in previous_assets:
+                              fail(f"Invalid previous {target} asset: {asset}")
+                          gh("release", "download", tag, "--repo", repo, "--pattern", asset, "--dir", temp)
+                          path = previous_dir / asset
+                          expected = manifest.get(f"{target}_sha256")
+                          api_digest = previous_assets[asset].get("digest") or ""
+                          if not expected and api_digest.startswith("sha256:"):
+                              expected = api_digest.removeprefix("sha256:")
+                          if not expected and "SHA256SUMS" in previous_assets:
+                              # The original Arch-only Niri manifest predates per-target
+                              # hashes, and older GitHub assets may lack an API digest.
+                              if legacy_checksums is None:
+                                  gh("release", "download", tag, "--repo", repo, "--pattern", "SHA256SUMS", "--dir", temp)
+                                  legacy_checksums = {}
+                                  for line in (previous_dir / "SHA256SUMS").read_text().splitlines():
+                                      match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *]([^/\\\s]+)", line)
+                                      if not match or match[2] in legacy_checksums:
+                                          fail("Invalid previous SHA256SUMS")
+                                      legacy_checksums[match[2]] = match[1]
+                              expected = legacy_checksums.get(asset)
+                          if not expected or not re.fullmatch(r"[0-9a-fA-F]{64}", expected) or digest(path) != expected.lower():
+                              fail(f"Previous {target} asset checksum unavailable or mismatched")
+                          shutil.copy2(path, release_dir / asset)
+                          info[target] = metadata(path, target, required=False)
+                          assets[target] = asset
+                          reused.append(target)
+
+              workspace = Path(os.environ["GITHUB_WORKSPACE"])
+              with tempfile.TemporaryDirectory(prefix=f"anland-{compositor}-tui-") as bundle_dir:
+                  subprocess.run(["bash", str(workspace / "scripts" / "package-tui.sh"),
+                                  "--output", bundle_dir, "--revision", os.environ["GITHUB_SHA"]], check=True)
+                  shutil.copy2(Path(bundle_dir) / bundle_name, release_dir / bundle_name)
+              generated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              records = ["format=1", f"release_tag={tag}",
+                         f"revision=run-{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}",
+                         f"generated_at={generated}", f"source_repository={os.environ['ANLAND_REPO']}",
+                         f"source_ref={os.environ['ANLAND_REF']}", f"source_commit={source_commit}"]
+              for target in targets:
+                  if target in assets:
+                      records.extend([f"{target}={assets[target]}", f"{target}_sha256={digest(release_dir / assets[target])}",
+                                      f"{target}_source_commit={info[target].get('source_commit', 'unknown')}"])
+              (release_dir / manifest_name).write_text("\n".join(records) + "\n")
+              files = [assets[target] for target in targets if target in assets] + [manifest_name, bundle_name]
+              (release_dir / "SHA256SUMS").write_text("".join(f"{digest(release_dir / name)}  {name}\n" for name in files))
+              files.append("SHA256SUMS")
+              title = f"Anland {compositor.title()} ARM64 预编译包"
+              notes = [f"# {title}", "", "发行版原生软件包与 patched Xwayland，使用目标系统的 apt、dnf 或 pacman 管理。",
+                       f"归档内目录：`anland-{compositor}-packages/<target>/`。", "",
+                       f"本次更新：{', '.join(updated)}。", f"沿用上次发布：{', '.join(reused) or '无'}。",
+                       f"暂缺平台：{', '.join(target for target in targets if target not in assets) or '无'}。", "",
+                       "| 平台 | 资产 | 构建时间 | 来源提交 |", "| --- | --- | --- | --- |"]
+              for target in targets:
+                  if target in assets:
+                      name = assets[target]
+                      notes.append(f"| {target} | [{name}]({server}/{repo}/releases/download/{tag}/{name}) | {info[target].get('build_time', 'unknown')} | {info[target].get('source_commit', 'unknown')} |")
+              notes.extend(["", f"`{manifest_name}` 映射平台与资产并记录 SHA-256；`SHA256SUMS` 同时校验安装器压缩包。",
+                            f"下载 `{bundle_name}`，保持解压后的 `tui/` 目录完整：",
+                            "", "```bash", f"tar -xzf {bundle_name}",
+                            f"sudo bash tui/install-anland-{compositor}.sh --1", "```",
+                            "卸载时将 `--1` 替换为 `--uninstall`。",
+                            "", f"本次构建来源：`{os.environ['ANLAND_REPO']}` @ `{source_commit}`（请求 `{os.environ['ANLAND_REF']}`）。",
+                            "沿用平台的实际源码提交保留在各平台元数据中。构建成功不代表已完成设备图形会话测试。"])
+              notes_path = release_dir / ".release-notes.md"
+              notes_path.write_text("\n".join(notes) + "\n")
+
+              if previous:
+                  # Same-version daily builds clobber the same asset name. Back up every
+                  # overwritten file before uploading, so a failed manifest/notes upload
+                  # cannot leave old checksums pointing at new archive bytes.
+                  previous_names = {entry["name"] for entry in previous["assets"]}
+                  uploads = [assets[target] for target in updated] + [bundle_name, manifest_name, "SHA256SUMS"]
+                  with tempfile.TemporaryDirectory(prefix=f"anland-{compositor}-rollback-") as temp:
+                      backup = Path(temp)
+                      overwritten = [name for name in uploads if name in previous_names]
+                      for name in overwritten:
+                          gh("release", "download", tag, "--repo", repo, "--pattern", name, "--dir", temp)
+                      old_notes = backup / ".previous-notes.md"
+                      old_notes.write_text(previous.get("body") or "")
+                      try:
+                          gh("release", "upload", tag, *(str(release_dir / assets[target]) for target in updated), "--repo", repo, "--clobber")
+                          gh("release", "upload", tag, *(str(release_dir / name) for name in [bundle_name, manifest_name, "SHA256SUMS"]), "--repo", repo, "--clobber")
+                          gh("release", "edit", tag, "--repo", repo, "--title", title, "--notes-file", str(notes_path), "--draft=false", "--latest=false")
+                      except SystemExit as error:
+                          restoration_errors = []
+                          if overwritten:
+                              result = gh("release", "upload", tag, *(str(backup / name) for name in overwritten), "--repo", repo, "--clobber", check=False)
+                              if result.returncode:
+                                  restoration_errors.append(result.stderr.strip())
+                          result = gh("release", "edit", tag, "--repo", repo, "--title", previous.get("name") or title,
+                                      "--notes-file", str(old_notes), "--draft=false", "--latest=false", check=False)
+                          if result.returncode:
+                              restoration_errors.append(result.stderr.strip())
+                          current = gh("api", f"repos/{repo}/releases/tags/{tag}", check=False)
+                          if current.returncode:
+                              restoration_errors.append(current.stderr.strip())
+                          else:
+                              for entry in json.loads(current.stdout)["assets"]:
+                                  if entry["name"] in uploads and entry["name"] not in previous_names:
+                                      result = gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{entry['id']}", check=False)
+                                      if result.returncode:
+                                          restoration_errors.append(result.stderr.strip())
+                          if restoration_errors:
+                              fail(f"Release update failed: {error}. Rollback also failed: {'; '.join(restoration_errors)}")
+                          fail(f"Release update failed; previous assets and release notes restored: {error}")
+                  # The manifest has committed. Stale assets are only housekeeping now;
+                  # retaining an unused old archive is safer than rolling back good data.
+                  for entry in previous["assets"]:
+                      if (entry["name"] == f"install-anland-{compositor}.sh" or
+                              any(Path(entry["name"]).match(asset_pattern(target)) and entry["name"] != assets[target] for target in updated)):
+                          result = gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{entry['id']}", check=False)
+                          if result.returncode:
+                              print(f"Warning: unable to remove stale asset {entry['name']}: {result.stderr.strip()}")
+              else:
+                  try:
+                      gh("release", "create", tag, *(str(release_dir / name) for name in files), "--repo", repo,
+                         "--draft", "--latest=false", "--target", os.environ["GITHUB_SHA"], "--title", title, "--notes-file", str(notes_path))
+                      gh("release", "edit", tag, "--repo", repo, "--title", title, "--notes-file", str(notes_path), "--draft=false", "--latest=false")
+                  except SystemExit:
+                      current = gh("api", f"repos/{repo}/releases/tags/{tag}", check=False)
+                      if current.returncode == 0 and json.loads(current.stdout).get("draft"):
+                          result = gh("release", "delete", tag, "--repo", repo, "--yes", check=False)
+                          if result.returncode:
+                              fail(f"Initial release failed and draft cleanup failed: {result.stderr.strip()}")
+                      raise
+              print(f"Updated {server}/{repo}/releases/tag/{tag}: {', '.join(updated)}; reused: {', '.join(reused) or 'none'}")
+
+
+          if __name__ == "__main__":
+              release_packages()
+          RELEASE_PACKAGES
+
+      - name: 同步到 CNB 国内镜像
+        if: ${{ inputs.publish_cnb }}
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+        shell: bash
+        run: bash scripts/publish-cnb-release.sh "anland-${COMPOSITOR}-packages"
