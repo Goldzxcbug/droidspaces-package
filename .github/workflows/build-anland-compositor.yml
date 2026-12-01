@@ -95,10 +95,13 @@ jobs:
           git -C "$source_dir" cat-file -e "${anland_commit}^{commit}"
           # 检查远端提交中的真实文件，避免只在本地存在的新配方进入整组矩阵后才失败。
           if [[ "$COMPOSITOR" == niri ]]; then
-            python3 - "$source_dir" "$anland_commit" <<'CHECK_NIRI_RECIPES'
-          import json, os, subprocess, sys
+            # Niri 配方可以通过符号链接共享后端，检查检出后的文件以解析链接。
+            git -C "$source_dir" checkout --quiet --detach "$anland_commit"
+            python3 - "$source_dir" <<'CHECK_NIRI_RECIPES'
+          import json, os, sys
+          from pathlib import Path
 
-          source_dir, commit = sys.argv[1], sys.argv[2]
+          source_dir = Path(sys.argv[1])
           recipe_dirs = {
               'ubuntu2604': 'Ubuntu2604_v5', 'debian13': 'Debian13_v5',
               'fedora43': 'Fedora43_v5', 'fedora44': 'Fedora44_v5',
@@ -121,14 +124,7 @@ jobs:
                   required.extend((recipe + 'sources.json', 'producers/common/latest-source.sh'))
               if target.startswith('fedora'):
                   required.append('producers/common/fedora-latest-srpm.sh')
-          missing = []
-          for name in sorted(set(required)):
-              res = subprocess.run(
-                  ['git', '-C', source_dir, 'cat-file', '-e', f'{commit}:{name}'],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-              )
-              if res.returncode != 0:
-                  missing.append(name)
+          missing = [name for name in sorted(set(required)) if not (source_dir / name).is_file()]
           if missing:
               print('所选 Anland 提交缺少 Niri 构建输入：', file=sys.stderr)
               print('\n'.join('  ' + name for name in missing), file=sys.stderr)
@@ -226,7 +222,8 @@ jobs:
             -e RECIPE -e JOBS="${JOBS:-4}" \
             -e DEBIAN_FRONTEND=noninteractive \
             -v "$output_dir:/build" \
-            -v "$PWD/scripts/retry-apt-update.sh:/run/retry-apt-update.sh:ro" \
+            --mount "type=bind,source=$PWD/scripts/retry-apt-update.sh,target=/run/retry-apt-update.sh,readonly" \
+            --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/run/anland-ci-ca-certificates.crt,readonly" \
             "$DISTRO_IMAGE" bash -s <<'ANLAND_BUILD'
           # Called as root in a disposable native ARM64 distribution container.
           set -euo pipefail
@@ -234,6 +231,9 @@ jobs:
           case "$BUILD_TARGET" in
               ubuntu2604|debian13)
                   source /run/retry-apt-update.sh
+                  if [[ $BUILD_TARGET == ubuntu2604 ]]; then
+                      configure_ubuntu_apt_https
+                  fi
                   retry_apt_update
                   apt-get install -y --no-install-recommends git ca-certificates sudo python3 \
                       build-essential devscripts dpkg-dev debhelper fakeroot quilt patch \

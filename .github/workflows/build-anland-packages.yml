@@ -406,6 +406,11 @@ jobs:
       BUILD_TARGET: ${{ matrix.target }}
 
     steps:
+      - name: 检出构建脚本
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: 解析构建目标
         id: target
         shell: bash
@@ -503,7 +508,8 @@ jobs:
             -e PKG_PATTERN \
             -v "$PWD/$OUTPUT_DIR:/root/kde-packages" \
             -v "$PWD/$OUTPUT_DIR:/tmp/kde-packages" \
-            -v "$PWD/scripts/retry-apt-update.sh:/run/retry-apt-update.sh:ro" \
+            --mount "type=bind,source=$PWD/scripts/retry-apt-update.sh,target=/run/retry-apt-update.sh,readonly" \
+            --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/run/anland-ci-ca-certificates.crt,readonly" \
             "$DISTRO_IMAGE" \
             bash -s <<'ANLAND_BUILD'
               set -euo pipefail
@@ -511,6 +517,9 @@ jobs:
               case "$BUILD_TARGET" in
                 Debian13|ubuntu2604)
                   source /run/retry-apt-update.sh
+                  if [[ $BUILD_TARGET == ubuntu2604 ]]; then
+                    configure_ubuntu_apt_https
+                  fi
                   retry_apt_update
                   apt-get install -y --no-install-recommends \
                     git ca-certificates sudo \
@@ -1397,6 +1406,11 @@ jobs:
       BUILD_TARGET: ${{ matrix.target }}
 
     steps:
+      - name: 检出构建脚本
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
       - name: 解析构建目标
         id: target
         shell: bash
@@ -1479,7 +1493,8 @@ jobs:
             -e XWAYLAND_PATCH \
             -e PKG_PATTERN \
             -v "$PWD/$OUTPUT_DIR:/packages" \
-            -v "$PWD/scripts/retry-apt-update.sh:/run/retry-apt-update.sh:ro" \
+            --mount "type=bind,source=$PWD/scripts/retry-apt-update.sh,target=/run/retry-apt-update.sh,readonly" \
+            --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/run/anland-ci-ca-certificates.crt,readonly" \
             "$DISTRO_IMAGE" \
             bash -s <<'ANLAND_BUILD'
               set -euo pipefail
@@ -1507,6 +1522,9 @@ jobs:
                   ;;
                 ubuntu2604|Debian13)
                   source /run/retry-apt-update.sh
+                  if [[ $BUILD_TARGET == ubuntu2604 ]]; then
+                    configure_ubuntu_apt_https
+                  fi
                   retry_apt_update
                   apt-get install -y --no-install-recommends \
                     git ca-certificates curl sudo \
@@ -2359,6 +2377,8 @@ jobs:
         target: ${{ fromJson(needs.prepare-session.outputs.targets) }}
     container:
       image: ${{ matrix.target == 'ubuntu2604' && 'ubuntu:26.04' || matrix.target == 'debian13' && 'debian:13' || matrix.target == 'fedora43' && 'fedora:43' || matrix.target == 'fedora44' && 'fedora:44' || matrix.target == 'fedora45' && 'fedora:45' || 'ogarcia/archlinux:latest' }}
+      volumes:
+        - /etc/ssl/certs/ca-certificates.crt:/run/anland-ci-ca-certificates.crt:ro
     env:
       TARGET: ${{ matrix.target }}
       ANLAND_REPO: ${{ inputs.session_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
@@ -2367,14 +2387,12 @@ jobs:
       PACKAGE_VERSION: 0.1.1
     steps:
       - name: 安装检出工具
+        if: ${{ matrix.target != 'ubuntu2604' }}
         shell: bash
         run: |
           set -eux
           if command -v apt-get >/dev/null; then
             export DEBIAN_FRONTEND=noninteractive
-            # ports.ubuntu.com republishes its indexes in place, so an update
-            # that lands mid-sync dies with "File has unexpected size ...
-            # Mirror sync in progress?" — transient, and gone on the next try.
             apt-get update || { sleep 10; apt-get update; }
             apt-get install -y --no-install-recommends ca-certificates git
           elif command -v dnf >/dev/null; then
@@ -2385,6 +2403,17 @@ jobs:
 
       - name: 检出打包项目
         uses: actions/checkout@v5
+
+      # checkout can download a source archive before Git is installed.
+      - name: 初始化 Ubuntu HTTPS 软件源并安装 Git
+        if: ${{ matrix.target == 'ubuntu2604' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/retry-apt-update.sh
+          configure_ubuntu_apt_https
+          retry_apt_update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git
 
       - name: 获取并固定 Anland Next 源码
         shell: bash
