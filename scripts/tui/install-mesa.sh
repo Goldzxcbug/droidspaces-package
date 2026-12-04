@@ -955,14 +955,20 @@ require_commands() {
         apt)
             command -v ldconfig >/dev/null 2>&1 || die \
                 "未找到 ldconfig。" "ldconfig was not found."
+            command -v ldd >/dev/null 2>&1 || die \
+                "未找到 ldd。" "ldd was not found."
             ;;
         dnf)
             command -v ldconfig >/dev/null 2>&1 || die \
                 "未找到 ldconfig。" "ldconfig was not found."
+            command -v ldd >/dev/null 2>&1 || die \
+                "未找到 ldd。" "ldd was not found."
             ;;
         pacman)
             command -v pacman >/dev/null 2>&1 || die \
                 "未找到 pacman。" "pacman was not found."
+            command -v ldd >/dev/null 2>&1 || die \
+                "未找到 ldd。" "ldd was not found."
             [[ -r "$PACMAN_CONFIG" ]] || die \
                 "无法读取 ${PACMAN_CONFIG}。" "Unable to read ${PACMAN_CONFIG}."
             ;;
@@ -1953,6 +1959,489 @@ install_media_decode_driver() {
     video_restart_notice
 }
 
+is_elf_file() {
+    local file="$1"
+    local magic
+
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    magic="$(od -An -tx1 -N4 "$file" 2>/dev/null | tr -d '[:space:]')" || return 1
+    [[ "$magic" == "7f454c46" ]]
+}
+
+collect_installed_shared_libraries() {
+    local scope="${1:-all}"
+    local entry path base
+    local -a candidates=()
+
+    if [[ "$scope" != media ]]; then
+        if [[ "$PACKAGE_MANAGER" == pacman ]]; then
+            if ((${#MESA_PACKAGE_NAMES[@]} > 0)); then
+                while IFS= read -r path; do
+                    [[ -n "$path" ]] || continue
+                    base="${path##*/}"
+                    case "$base" in
+                        *.so|*.so.*)
+                            is_elf_file "$path" && candidates+=("$path")
+                            ;;
+                    esac
+                done < <(pacman -Qlq "${MESA_PACKAGE_NAMES[@]}" 2>/dev/null || true)
+            fi
+        elif [[ -n "$WORK_DIR" && -f "$WORK_DIR/archive.list" ]]; then
+            while IFS= read -r entry; do
+                entry="${entry#./}"
+                [[ -n "$entry" && "$entry" != */ ]] || continue
+                path="/$entry"
+                base="${path##*/}"
+                case "$base" in
+                    *.so|*.so.*)
+                        is_elf_file "$path" && candidates+=("$path")
+                        ;;
+                esac
+            done < "$WORK_DIR/archive.list"
+        fi
+    fi
+
+    if [[ -n "$MEDIA_DRIVER_INSTALL_PATH" ]] && is_elf_file "$MEDIA_DRIVER_INSTALL_PATH"; then
+        candidates+=("$MEDIA_DRIVER_INSTALL_PATH")
+    fi
+
+    ((${#candidates[@]} > 0)) || return 0
+    printf '%s\n' "${candidates[@]}" | LC_ALL=C sort -u
+}
+
+find_missing_shared_libraries() {
+    local file soname
+    local -a missing=()
+
+    (($# > 0)) || return 0
+    for file in "$@"; do
+        while IFS= read -r soname; do
+            [[ -n "$soname" ]] && missing+=("$soname")
+        done < <(
+            LC_ALL=C ldd "$file" 2>/dev/null | awk '
+                /=>[[:space:]]+not found([[:space:]]|$)/ {
+                    soname = $1
+                    sub(/^[[:space:]]+/, "", soname)
+                    sub(/^.*\//, "", soname)
+                    if (soname != "") print soname
+                }
+            ' || true
+        )
+    done
+
+    ((${#missing[@]} > 0)) || return 0
+    printf '%s\n' "${missing[@]}" | LC_ALL=C sort -u
+}
+
+is_excluded_runtime_package() {
+    local package="$1"
+    local held
+
+    [[ -n "$package" ]] || return 0
+    case "$PACKAGE_MANAGER" in
+        apt)
+            case "$package" in
+                libegl-mesa0|libgbm1|libgl1-mesa-dri|libglx-mesa0|mesa-libgallium|mesa-vulkan-drivers|systemd|systemd-*)
+                    return 0
+                    ;;
+            esac
+            ;;
+        dnf)
+            case "$package" in
+                mesa*|systemd*|*-devel|*-debuginfo|*-debugsource)
+                    return 0
+                    ;;
+            esac
+            ;;
+        pacman)
+            case "$package" in
+                systemd|systemd-libs|systemd-sysvcompat|kwin|xorg-xwayland|*-debug|lib32-*)
+                    return 0
+                    ;;
+            esac
+            for held in "${MESA_PACKAGE_NAMES[@]}"; do
+                [[ "$package" == "$held" ]] && return 0
+            done
+            ;;
+    esac
+    return 1
+}
+
+apt_policy_state() {
+    local package="$1"
+
+    LC_ALL=C apt-cache policy "$package" 2>/dev/null | awk '
+        /^[[:space:]]*Installed:[[:space:]]*/ { installed = $2 }
+        /^[[:space:]]*Candidate:[[:space:]]*/ { candidate = $2 }
+        END {
+            if (candidate == "" || candidate == "(none)") exit 1
+            if (installed == "" || installed == "(none)") print "uninstalled"
+            else print "installed"
+        }
+    '
+}
+
+apt_candidates_for_soname() {
+    local soname="$1"
+    local stem version major base primary alt
+    local -a candidates=()
+
+    case "$soname" in
+        libz.so.1)
+            candidates+=(zlib1g)
+            ;;
+        libSPIRV-Tools*.so*)
+            candidates+=(libspirv-tools0 spirv-tools)
+            ;;
+    esac
+
+    if [[ "$soname" =~ ^libLLVM\.so\.([0-9]+) ]] || [[ "$soname" =~ ^libLLVM-([0-9]+)\.so ]]; then
+        major="${BASH_REMATCH[1]}"
+        candidates+=("libllvm${major}" "libllvm${major}t64")
+    elif [[ "$soname" =~ ^libclang-cpp\.so\.([0-9]+) ]] || [[ "$soname" =~ ^libclang-cpp-([0-9]+)\.so ]]; then
+        major="${BASH_REMATCH[1]}"
+        candidates+=("libclang-cpp${major}" "libclang-cpp${major}t64")
+    elif [[ "$soname" =~ ^libicu[^.]*\.so\.([0-9]+) ]]; then
+        major="${BASH_REMATCH[1]}"
+        candidates+=("libicu${major}" "libicu${major}t64")
+    elif [[ "$soname" =~ ^libxml2\.so\.([0-9]+) ]]; then
+        major="${BASH_REMATCH[1]}"
+        candidates+=("libxml2-${major}" "libxml2-${major}t64" libxml2t64 libxml2)
+    fi
+
+    if [[ "$soname" == *.so.* ]]; then
+        stem="${soname%.so.*}"
+        version="${soname#*.so.}"
+        major="${version%%.*}"
+        base="${stem,,}"
+        base="${base//_/-}"
+        if [[ "$major" =~ ^[0-9]+$ ]]; then
+            if [[ "$base" =~ [0-9]$ ]]; then
+                primary="${base}-${major}"
+                alt="${base}${major}"
+            else
+                primary="${base}${major}"
+                alt="${base}-${major}"
+            fi
+            candidates+=("${primary}t64" "$primary" "${alt}t64" "$alt")
+        fi
+        if [[ "$version" == *.* ]]; then
+            candidates+=("${base}-${version}" "${base}${version}")
+        fi
+        candidates+=("${base}t64" "$base")
+    elif [[ "$soname" == *.so ]]; then
+        stem="${soname%.so}"
+        base="${stem,,}"
+        base="${base//_/-}"
+        candidates+=("${base}t64" "$base")
+    fi
+
+    ((${#candidates[@]} > 0)) || return 0
+    printf '%s\n' "${candidates[@]}" | awk '!seen[$0]++'
+}
+
+resolve_apt_package_for_soname() {
+    local soname="$1"
+    local candidate state fallback_installed="" stem base escaped_base major version
+
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        is_excluded_runtime_package "$candidate" && continue
+        state="$(apt_policy_state "$candidate" || true)"
+        if [[ "$state" == "uninstalled" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        elif [[ "$state" == "installed" && -z "$fallback_installed" ]]; then
+            fallback_installed="$candidate"
+        fi
+    done < <(apt_candidates_for_soname "$soname")
+
+    if command -v apt-file >/dev/null 2>&1; then
+        if [[ "${RUNTIME_APT_FILE_UPDATED:-false}" != true ]]; then
+            apt-file update >/dev/null 2>&1 || true
+            RUNTIME_APT_FILE_UPDATED=true
+        fi
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] || continue
+            case "$candidate" in
+                *-dev|*-dbg|*-dbgsym|*-doc) continue ;;
+            esac
+            is_excluded_runtime_package "$candidate" && continue
+            state="$(apt_policy_state "$candidate" || true)"
+            if [[ "$state" == "uninstalled" ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+            elif [[ "$state" == "installed" && -z "$fallback_installed" ]]; then
+                fallback_installed="$candidate"
+            fi
+        done < <(
+            LC_ALL=C apt-file search --fixed-string "/${soname}" 2>/dev/null | awk -v target="$soname" '
+                {
+                    colon = index($0, ":")
+                    if (colon <= 1) next
+                    pkg = substr($0, 1, colon - 1)
+                    path = substr($0, colon + 1)
+                    sub(/^[[:space:]]+/, "", path)
+                    if (path == "/usr/lib/aarch64-linux-gnu/" target ||
+                        path == "/lib/aarch64-linux-gnu/" target ||
+                        path == "/usr/lib/" target ||
+                        path == "/lib/" target) {
+                        if (!seen[pkg]++) print pkg
+                    }
+                }
+            ' || true
+        )
+    fi
+
+    if [[ "$soname" == *.so.* ]]; then
+        stem="${soname%.so.*}"
+        version="${soname#*.so.}"
+        major="${version%%.*}"
+        base="${stem,,}"
+        base="${base//_/-}"
+        if [[ "$base" =~ ^[a-z0-9][a-z0-9.+-]*$ && "$major" =~ ^[0-9]+$ ]]; then
+            escaped_base="$(printf '%s' "$base" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')"
+            while IFS= read -r candidate; do
+                [[ -n "$candidate" ]] || continue
+                case "$candidate" in
+                    *-dev|*-dbg|*-dbgsym|*-doc|*-common|*-bin|*-utils|*-tools) continue ;;
+                esac
+                is_excluded_runtime_package "$candidate" && continue
+                state="$(apt_policy_state "$candidate" || true)"
+                if [[ "$state" == "uninstalled" ]]; then
+                    printf '%s\n' "$candidate"
+                    return 0
+                elif [[ "$state" == "installed" && -z "$fallback_installed" ]]; then
+                    fallback_installed="$candidate"
+                fi
+            done < <(
+                LC_ALL=C apt-cache search --names-only "^${escaped_base}" 2>/dev/null | awk -v base="$base" -v major="$major" '
+                    {
+                        pkg = $1
+                        if (index(pkg, base) == 1 && index(pkg, major) > length(base)) {
+                            if (!seen[pkg]++) print pkg
+                        }
+                    }
+                ' || true
+            )
+        fi
+    fi
+
+    if [[ -n "$fallback_installed" ]]; then
+        printf '%s\n' "$fallback_installed"
+        return 0
+    fi
+    return 1
+}
+
+install_missing_libraries_apt() {
+    local soname package
+    local -a packages=()
+    local -A seen_packages=()
+
+    command -v apt-cache >/dev/null 2>&1 || die "未找到 apt-cache。" "apt-cache was not found."
+    command -v apt-get >/dev/null 2>&1 || die "未找到 apt-get。" "apt-get was not found."
+
+    if [[ "${RUNTIME_APT_UPDATED:-false}" != true ]]; then
+        log "正在更新 APT 软件包索引以补全缺失的共享库..." \
+            "Updating APT package indexes to resolve missing shared libraries..."
+        DEBIAN_FRONTEND=noninteractive apt-get update || \
+            log "警告：apt-get update 失败，将尝试使用现有索引继续解析。" \
+                "Warning: apt-get update failed; attempting resolution with existing indexes."
+        RUNTIME_APT_UPDATED=true
+    fi
+
+    for soname in "$@"; do
+        package="$(resolve_apt_package_for_soname "$soname" || true)"
+        if [[ -n "$package" ]]; then
+            log "共享库 ${soname} -> 软件包 ${package}" \
+                "Shared library ${soname} -> package ${package}"
+            if [[ -z "${seen_packages[$package]+present}" ]]; then
+                seen_packages["$package"]=1
+                packages+=("$package")
+            fi
+        fi
+    done
+
+    ((${#packages[@]} > 0)) || return 1
+    log "正在通过 APT 自动补全缺失的运行时依赖: ${packages[*]}" \
+        "Installing missing runtime dependencies via APT: ${packages[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+}
+
+resolve_dnf_package_for_soname() {
+    local soname="$1"
+    local capability candidate
+
+    for capability in \
+        "${soname}()(64bit)" \
+        "/usr/lib64/${soname}" \
+        "/lib64/${soname}" \
+        "$soname"; do
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] || continue
+            is_excluded_runtime_package "$candidate" && continue
+            printf '%s\n' "$candidate"
+            return 0
+        done < <(
+            LC_ALL=C dnf repoquery --quiet --whatprovides "$capability" \
+                --latest-limit=1 --queryformat '%{name}\n' 2>/dev/null || true
+        )
+    done
+    return 1
+}
+
+install_missing_libraries_dnf() {
+    local soname package
+    local -a packages=()
+    local -A seen_packages=()
+
+    command -v dnf >/dev/null 2>&1 || die "未找到 dnf。" "dnf was not found."
+
+    for soname in "$@"; do
+        package="$(resolve_dnf_package_for_soname "$soname" || true)"
+        if [[ -n "$package" ]]; then
+            log "共享库 ${soname} -> 软件包 ${package}" \
+                "Shared library ${soname} -> package ${package}"
+            if [[ -z "${seen_packages[$package]+present}" ]]; then
+                seen_packages["$package"]=1
+                packages+=("$package")
+            fi
+        fi
+    done
+
+    ((${#packages[@]} > 0)) || return 1
+    log "正在通过 DNF 自动补全缺失的运行时依赖: ${packages[*]}" \
+        "Installing missing runtime dependencies via DNF: ${packages[*]}"
+    dnf install -y --setopt=install_weak_deps=False --exclude='systemd*' "${packages[@]}"
+}
+
+resolve_pacman_package_for_soname() {
+    local soname="$1"
+    local query candidate major
+
+    for query in "usr/lib/${soname}" "lib/${soname}"; do
+        while IFS= read -r candidate; do
+            candidate="${candidate#*/}"
+            [[ -n "$candidate" ]] || continue
+            is_excluded_runtime_package "$candidate" && continue
+            printf '%s\n' "$candidate"
+            return 0
+        done < <(LC_ALL=C pacman -Fq "$query" 2>/dev/null || true)
+    done
+
+    if [[ "$soname" =~ ^libLLVM\.so\.([0-9]+) ]] || [[ "$soname" =~ ^libLLVM-([0-9]+)\.so ]]; then
+        major="${BASH_REMATCH[1]}"
+        for candidate in "llvm${major}-libs" "llvm-libs" "llvm${major}"; do
+            is_excluded_runtime_package "$candidate" && continue
+            if pacman -Si "$candidate" >/dev/null 2>&1; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+install_missing_libraries_pacman() {
+    local soname package
+    local -a packages=()
+    local -A seen_packages=()
+
+    command -v pacman >/dev/null 2>&1 || die "未找到 pacman。" "pacman was not found."
+
+    if [[ "${RUNTIME_PACMAN_FILES_SYNCED:-false}" != true ]]; then
+        log "正在同步 Pacman 文件数据库以补全缺失的共享库..." \
+            "Syncing Pacman file databases to resolve missing shared libraries..."
+        pacman -Fy --noconfirm >/dev/null 2>&1 || \
+            log "警告：pacman -Fy 同步失败，将尝试使用现有数据库继续解析。" \
+                "Warning: pacman -Fy sync failed; attempting resolution with existing databases."
+        RUNTIME_PACMAN_FILES_SYNCED=true
+    fi
+
+    for soname in "$@"; do
+        package="$(resolve_pacman_package_for_soname "$soname" || true)"
+        if [[ -n "$package" ]]; then
+            log "共享库 ${soname} -> 软件包 ${package}" \
+                "Shared library ${soname} -> package ${package}"
+            if [[ -z "${seen_packages[$package]+present}" ]]; then
+                seen_packages["$package"]=1
+                packages+=("$package")
+            fi
+        fi
+    done
+
+    ((${#packages[@]} > 0)) || return 1
+    log "正在通过 Pacman 自动补全缺失的运行时依赖: ${packages[*]}" \
+        "Installing missing runtime dependencies via Pacman: ${packages[*]}"
+    pacman -S --noconfirm --needed "${packages[@]}"
+}
+
+ensure_runtime_shared_libraries() {
+    ds_operation_phase verify
+    local scope="${1:-all}"
+    local pass=0
+    local max_passes=2
+    local previous_missing="" current_missing=""
+    local RUNTIME_APT_UPDATED=false
+    local RUNTIME_APT_FILE_UPDATED=false
+    local RUNTIME_PACMAN_FILES_SYNCED=false
+    local -a shared_libraries=()
+    local -a missing_libraries=()
+
+    command -v ldconfig >/dev/null 2>&1 && ldconfig || true
+    mapfile -t shared_libraries < <(collect_installed_shared_libraries "$scope")
+    if ((${#shared_libraries[@]} == 0)); then
+        return 0
+    fi
+
+    log "正在检查已安装驱动的共享库依赖 (${#shared_libraries[@]} 个库文件)..." \
+        "Checking shared library dependencies for installed drivers (${#shared_libraries[@]} files)..."
+
+    while true; do
+        mapfile -t missing_libraries < <(find_missing_shared_libraries "${shared_libraries[@]}")
+        if ((${#missing_libraries[@]} == 0)); then
+            log "共享库依赖检查通过。" "Shared library dependency check passed."
+            return 0
+        fi
+
+        current_missing="${missing_libraries[*]}"
+        if ((pass >= max_passes)) || [[ "$current_missing" == "$previous_missing" ]]; then
+            die "共享库依赖检查失败，以下共享库仍缺失：${current_missing}" \
+                "Shared library dependency check failed; still missing: ${current_missing}"
+        fi
+        previous_missing="$current_missing"
+        pass=$((pass + 1))
+
+        log "检测到缺失的共享库，正在自动补全: ${current_missing}" \
+            "Detected missing shared libraries; installing providers automatically: ${current_missing}"
+
+        case "$PACKAGE_MANAGER" in
+            apt)
+                install_missing_libraries_apt "${missing_libraries[@]}" || die \
+                    "无法通过 APT 自动补全缺失的共享库：${current_missing}" \
+                    "Failed to automatically install missing shared libraries via APT: ${current_missing}"
+                ;;
+            dnf)
+                install_missing_libraries_dnf "${missing_libraries[@]}" || die \
+                    "无法通过 DNF 自动补全缺失的共享库：${current_missing}" \
+                    "Failed to automatically install missing shared libraries via DNF: ${current_missing}"
+                ;;
+            pacman)
+                install_missing_libraries_pacman "${missing_libraries[@]}" || die \
+                    "无法通过 Pacman 自动补全缺失的共享库：${current_missing}" \
+                    "Failed to automatically install missing shared libraries via Pacman: ${current_missing}"
+                ;;
+            *)
+                die "内部错误：未知的软件包管理器 ${PACKAGE_MANAGER}。" \
+                    "Internal error: unknown package manager ${PACKAGE_MANAGER}."
+                ;;
+        esac
+
+        command -v ldconfig >/dev/null 2>&1 && ldconfig || true
+    done
+}
+
 install_mesa() {
     log "正在准备 Mesa / 媒体解码驱动..." "Preparing Mesa / media decode drivers..."
     WORK_DIR="$(mktemp -d -t install-mesa.XXXXXXXX)" || die \
@@ -1966,6 +2455,7 @@ install_mesa() {
     if [[ "$INSTALL_SCOPE" == media ]]; then
         download_media_decode_driver
         install_media_decode_driver
+        ensure_runtime_shared_libraries media
         return 0
     fi
     if [[ "$CHOOSE_VERSION" == true ]]; then
@@ -2013,6 +2503,7 @@ install_mesa() {
     if [[ "$INSTALL_SCOPE" == all ]]; then
         install_media_decode_driver
     fi
+    ensure_runtime_shared_libraries "$INSTALL_SCOPE"
     record_component_version "$(mesa_archive_version)"
 }
 
