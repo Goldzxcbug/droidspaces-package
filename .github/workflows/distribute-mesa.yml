@@ -444,6 +444,14 @@ jobs:
           shopt -s nullglob
           for pattern in "${patterns[@]}"; do
             latest_mesa_assets=("$RUNNER_TEMP/mesa-version-0/mesa-for-android-container_"$pattern)
+            # 上游已停止发布 Ubuntu 25.10 资产，历史版本仍可能提供。
+            if [[ "$pattern" == '*_ubuntu_questing_arm64.tar.gz' && ${#latest_mesa_assets[@]} -eq 0 ]] &&
+                jq -e 'all(.assets[].name;
+                  (startswith("mesa-for-android-container_") and endswith("_ubuntu_questing_arm64.tar.gz")) | not
+                )' "$mesa_metadata" >/dev/null; then
+              echo "所选上游版本未提供 Ubuntu 25.10 (Questing) Mesa 资产。"
+              continue
+            fi
             # 手动指定的历史版本可能早于 Fedora 45 资产首次发布。
             if [[ "$pattern" == '*_fedora_45_arm64.tar.gz' && -n "$REQUESTED_TAG" &&
                   ${#latest_mesa_assets[@]} -eq 0 ]]; then
