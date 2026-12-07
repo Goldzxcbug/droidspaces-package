@@ -1,47 +1,60 @@
 # Droidspaces 软件包构建
 
-本仓库为 Anland 构建 ARM64 发行版软件包，发布包含安装器及共享函数的压缩包、平台清单和 CNB 镜像。
+本仓库为 Droidspaces 容器构建并分发 ARM64 发行版软件包、运行期管理工具 [Droidspaces TUI](scripts/tui/README.md)、校验清单与 CNB 国内镜像。
 
-| 组件 | Ubuntu 26.04 | Debian 13 | Fedora 43/44/45 | Arch Linux ARM | 安装器 |
-| --- | --- | --- | --- | --- | --- |
-| KDE / KWin | ✓ | ✓ | ✓ | ✓ | `install-anland-kde.sh` |
-| GNOME / Mutter | ✓ | ✓ | ✓ | ✓ | `install-anland-gnome.sh` |
-| Niri | ✓ | ✓ | ✓ | ✓ | `install-anland-niri.sh` |
-| Hyprland | ✓ | ✓ | ✓ | ✓ | `install-anland-hyprland.sh` |
-| Mango | ✓ | ✓ | ✓ | ✓ | `install-anland-mango.sh` |
-| Denial | ✓ | ✓ | ✓ | ✓ | `install-anland-denial.sh` |
-| Anland Next session | ✓ | ✓ | ✓ | ✓ | `install-anland-next.sh` |
+## 产物总览
 
-构建使用 `ubuntu-24.04-arm` 原生 ARM64 runner，在目标发行版容器中编译。桌面包包含配套 patched Xwayland；依赖由目标系统的 apt、dnf 或 pacman 管理。
+| 类别 | 固定 Release 标签 | 覆盖发行版（ARM64） | 触发方式 | 安装入口 |
+| --- | --- | --- | --- | --- |
+| Anland 桌面组件（KDE / GNOME / Niri / Hyprland / Mango / Denial） | `anland-<组件>-packages` | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-*.sh` |
+| Anland Next session | `anland-session-packages` | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-next.sh` |
+| Mesa + 视频编解码（VA-API） | `mesa-for-android-container` | Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | `install-mesa.sh` |
+| Hangover Wine | `hangover-wine-packages` | Ubuntu 24.04/25.10/26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每周日 10:00（UTC+8）/ 手动 | `install-hangover-wine.sh` |
+| Wine 开源替代字体 | `winefonts` | 通用（与发行版无关） | 本地脚本发布 | `install-winefonts.sh` |
+| systemd 257 旧内核兼容包 | `systemd257-packages` | Ubuntu 26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | 由 RootFS 构建期 `systemd257.sh` 消费 |
+| Droidspaces TUI 与受管脚本 | `Gold-bug-tui` | 通用（覆盖上述受支持发行版） | 手动 | `install-tui.sh` / `droidspaces-tui` |
 
-## 运行构建
+所有 CI 构建均使用 `ubuntu-24.04-arm` 原生 ARM64 runner（在目标发行版容器内编译）或 `ubuntu-26.04` 协调 runner。
 
-在 GitHub Actions 中选择：
+## 源码来源与工作流
 
-- **构建 Anland 软件包**：分别选择 KDE、GNOME、Niri、Hyprland、Mango、Denial 和 Next session 及其发行版目标。
-
-主工作流每天北京时间 08:00 构建全部组件。每次先将 Anland ref 固定为提交，再启动平台任务。`all` 中失败的平台沿用固定 Release 的旧包；指定单平台失败时不更新该 Release；没有新包时跳过发布。
-
-| 组件 | 源码参数 | 默认来源 |
+| 工作流 / 脚本 | 说明 | 默认源码来源 |
 | --- | --- | --- |
-| KDE、GNOME、Niri、Hyprland、Mango、Denial | `anland_repo`、`anland_ref` | `https://github.com/Goldzxcbug/anland.git` 的 `Gold` 分支。 |
-| Next session | `session_repo`、`session_ref` | `https://github.com/SuperTurtleDev/anland.git` 的 `main` 分支。 |
+| **构建 Anland 软件包**（`build-anland-packages.yml` + `build-anland-compositor.yml`） | 七条独立流水线并行构建与发布。每次先将 ref 解析为单个提交；`all` 中失败的平台沿用固定 Release 的旧包，指定单平台失败时不更新该 Release，没有新包时跳过发布。桌面包包含配套 patched Xwayland，依赖由目标系统的 apt、dnf 或 pacman 管理。 | KDE、GNOME、Niri、Hyprland、Mango、Denial：`https://github.com/SuperTurtleDev/anland.git` 的 `legacy` 分支；Next session：`https://github.com/SuperTurtleDev/anland.git` 的 `main` 分支。 |
+| **分发 Mesa for Android Container**（`distribute-mesa.yml`） | 按版本号去重分发上游 Mesa 资产（保留所选版本及此前最多两个不同版本号），可选补充构建上游未提供的 Debian 12（bookworm）ARM64 资产（默认跳过并复用上次发布），同时同步 `msm_drm_drv_video.so` VA-API 驱动，生成 `mesa-distribution-manifest` 与 `mesa-versions-manifest`。 | Mesa：`https://github.com/lfdevs/mesa-for-android-container`；媒体解码：`https://github.com/Goldzxcbug/droidspaces-media-decode`。 |
+| **构建 Hangover Wine 软件包**（`build-wine.yml`） | 构建各发行版 ARM64 原生 Hangover Wine 包并生成 `hangover-wine-manifest`；支持 `all` 或替换单个平台。 | `https://github.com/mikugirls/hangover.git` 的 `main` 分支。 |
+| **Wine 开源替代字体**（`scripts/prepare-winefonts.sh`、`scripts/publish-winefonts.sh`） | 在本地从开源字体目录打包最高压缩率 `tar.xz`、校验 `FONT-LICENSES.tsv` 许可证清单，并发布 `winefonts` Release 与 `winefonts-manifest`。 | 由本地字体目录及 `FONT-LICENSES.tsv` 指定。 |
+| **构建 systemd 257 软件包**（`build-packages.yml`） | 应用 `patches/` 中的 Droidspaces 旧内核及新工具链兼容补丁，按发行版原生格式构建完整 systemd 257 包族并生成 `SHA256SUMS`。 | 各目标发行版原生打包规则与 `patches/*.patch`。 |
+| **发布 Droidspaces TUI**（`publish-tui.yml`） | 对 `scripts/package-tui.sh`、`scripts/render-standalone-installer.sh` 与 `scripts/tui/` 执行 `bash -n` 及 `shellcheck -S error` 检查，打包发布 `Gold-bug-tui.tar.gz`、`install-tui.sh` 与 `Gold-bug-tui-manifest`。 | 本仓库 `main` 分支的 `scripts/tui/`。 |
+| **同步 GitHub Release 到 CNB**（`sync-cnb-release.yml`） | 手动同步单个或全部 GitHub Release 到 CNB 国内镜像。 | 当前仓库已发布的 GitHub Release。 |
+| **清理过期 Actions 运行记录**（`cleanup-actions.yml`） | 按保留天数清理已完成的工作流运行记录与关联 artifact，默认 `dry_run: true`。 | — |
 
-手动运行时可覆盖源码参数。新增 producer 配方、`producers/common/` 和共享源码修改应先提交并推送到所选 ref；Actions 从该远端提交读取源码和检查配方。
+手动运行构建工作流时可按输入参数覆盖源码仓库或 ref。新增 Anland producer 配方、`producers/common/` 或共享源码修改应先提交并推送到所选 ref；Actions 从该远端提交读取源码和检查配方。
 
-## 安装与发布
+## 安装与发布约定
 
-固定 Release 标签为 `anland-<组件>-packages`，Next session 使用 `anland-session-packages`。从对应 Release 下载 `Gold-bug-tui.tar.gz`，解压后运行需要的安装器：
+### 使用 Droidspaces TUI（推荐）
+
+从 `Gold-bug-tui` Release 下载独立引导安装器 `install-tui.sh` 安装完整 TUI、所有组件安装器与共享库，详见 [Droidspaces TUI 文档](scripts/tui/README.md)：
 
 ```bash
-tar -xzf Gold-bug-tui.tar.gz
-sudo bash tui/install-anland-niri.sh --1
+curl -fsSLO https://github.com/Goldzxcbug/droidspaces-package/releases/download/Gold-bug-tui/install-tui.sh
+sudo bash install-tui.sh --source github
 ```
 
-保持 `tui/` 和其中的 `lib/` 目录完整。七个安装器分别保留自己的入口，重复函数由 `lib/*.sh` 提供。`-1`、`-2`、`-3` 分别选择 GitHub、代理和 CNB，`--uninstall` 用于卸载。
+### 从组件 Release 直接安装
 
-桌面归档目录为 `anland-<组件>-packages/<小写平台>/`，`anland-<组件>-manifest` 将平台映射到附件。KDE/GNOME 使用清单中的 `<平台>_sha256`；Niri、Hyprland、Mango、Denial 还发布 `SHA256SUMS`。Next session 直接发布原生包与 `SHA256SUMS`。沿用的旧包保留自身构建信息。
+- **Anland 组件**：从对应 `anland-<组件>-packages` 或 `anland-session-packages` Release 下载 `Gold-bug-tui.tar.gz`，保持解压后的 `tui/` 和 `tui/lib/` 目录完整：
+  ```bash
+  tar -xzf Gold-bug-tui.tar.gz
+  sudo bash tui/install-anland-niri.sh --1
+  ```
+- **Mesa / Hangover Wine / Wine 字体**：可直接使用 TUI，也可从对应 Release 下载独立渲染好的单文件脚本（发布时通过 `scripts/render-standalone-installer.sh` 自动内联 `lib/operation-common.sh`）运行，例如 `sudo bash install-mesa.sh --1`。
 
-同一压缩包同时随 [Droidspaces TUI](scripts/tui/README.md) 发布。TUI 发布还保留独立的 `install-tui.sh` 引导器，用于下载、校验和安装完整压缩包；更新时安装器与共享库一起处理。RootFS 构建下载并解压压缩包，将共享库安装到 `/usr/local/lib/droidspaces/tui/`。
+安装器通用参数：`-1`/`--1`、`-2`/`--2`、`-3`/`--3` 分别选择 GitHub、`gh-proxy.com` 代理和 CNB，`--uninstall` 用于卸载。
 
-CNB 同步需要仓库 Secret `CNB_TOKEN` 和 Variable `CNB_REPO`，手动构建可关闭同步。
+### 清单、共享库与 CNB 同步
+
+- **共享库**：`scripts/tui/lib/` 中的共享函数（事务锁与备份恢复 `operation-common.sh` 及 Anland 共用库 `anland-*.sh`）随 `Gold-bug-tui.tar.gz` 一起打包发布，系统安装目标为 `/usr/local/lib/droidspaces/tui/`。RootFS 构建通过 `sync-tui.sh` 下载校验同一压缩包并安装到容器内。
+- **校验清单**：Anland 桌面归档目录为 `anland-<组件>-packages/<小写平台>/`，由 `anland-<组件>-manifest` 映射附件与摘要（Niri、Hyprland、Mango、Denial 和 Next session 同时提供 `SHA256SUMS`）；Mesa、Hangover Wine 与 Wine 字体均附带各自 manifest 供 GitHub/CNB 校验；沿用的旧包保留自身构建信息。
+- **CNB 同步**：所有自动发布工作流默认同步到 CNB，需要配置仓库 Secret `CNB_TOKEN` 和 Variable `CNB_REPO`，手动触发时可关闭 `publish_cnb`。

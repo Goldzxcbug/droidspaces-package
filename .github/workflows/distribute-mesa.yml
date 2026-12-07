@@ -60,6 +60,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash -n scripts/render-standalone-installer.sh
+          bash -n scripts/tui/lib/operation-common.sh
           bash -n scripts/tui/install-mesa.sh
           bash -n scripts/tui/droidspaces-tui.sh
 
@@ -551,7 +553,8 @@ jobs:
               "$(awk '$2 == "msm_drm_drv_video.so" { count += 1 } END { print count + 0 }' \
                 "$asset_dir/SHA256SUMS")" == 1 ]]
 
-          install -m 0755 scripts/tui/install-mesa.sh "$asset_dir/install-mesa.sh"
+          bash scripts/render-standalone-installer.sh \
+            scripts/tui/install-mesa.sh "$asset_dir/install-mesa.sh"
           versions_manifest="$asset_dir/mesa-versions-manifest"
           {
             printf 'format=1\nrelease_tag=%s\n' "$DISTRIBUTION_TAG"

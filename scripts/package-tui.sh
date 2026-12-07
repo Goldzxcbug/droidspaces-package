@@ -30,7 +30,7 @@ declare -a ROOT_SCRIPTS=(
     install-anland-denial.sh
 )
 declare -a REQUIRED_LIBRARIES=(
-    anland-common.sh anland-archive-common.sh anland-compositor-common.sh
+    operation-common.sh anland-common.sh anland-archive-common.sh anland-compositor-common.sh
 )
 declare -A REGISTERED_ROOTS=()
 

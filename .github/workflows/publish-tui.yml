@@ -52,6 +52,8 @@ jobs:
           source_dir="$GITHUB_WORKSPACE/scripts/tui"
           bash -n scripts/package-tui.sh
           shellcheck -S error scripts/package-tui.sh
+          bash -n scripts/render-standalone-installer.sh
+          shellcheck -S error scripts/render-standalone-installer.sh
           mapfile -t scripts < <(
             find "$source_dir" -type f -name '*.sh' -printf '%P\n' | sort
           )

@@ -980,8 +980,8 @@ jobs:
             exit 1
           fi
 
-          cp scripts/tui/install-hangover-wine.sh "$installer"
-          chmod +x "$installer"
+          bash scripts/render-standalone-installer.sh \
+            scripts/tui/install-hangover-wine.sh "$installer"
           {
             echo 'format=1'
             echo "release_tag=$release_tag"

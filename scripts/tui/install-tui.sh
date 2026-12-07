@@ -811,7 +811,8 @@ parse_files_manifest() {
     done
     for required in droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh install-tui.sh \
         install-anland-{kde,gnome,next,niri,hyprland,mango,denial}.sh \
-        install-{mesa,hangover-wine,winefonts}.sh lib/anland-{common,archive-common,compositor-common}.sh; do
+        install-{mesa,hangover-wine,winefonts}.sh \
+        lib/operation-common.sh lib/anland-{common,archive-common,compositor-common}.sh; do
         [[ "${seen_assets[$required]-}" == 1 ]] || die "TUI 压缩包缺少必要文件：$required"
     done
     while IFS= read -r -d '' file; do
@@ -879,9 +880,10 @@ verify_release_unchanged() {
 }
 
 asset_selected() {
-    local role="$1"
+    local role="$1" asset="${2:-}"
     case "$UPDATE_SCOPE:$role" in
         all:tui|all:installer|all:library|tui:tui|scripts:installer|scripts:library) return 0 ;;
+        tui:library) [[ "$asset" == lib/operation-common.sh ]] ;;
         *) return 1 ;;
     esac
 }
@@ -894,10 +896,10 @@ aliases_need_update() {
 }
 
 select_updates() {
-    local index target actual_sha anland_changed=false
+    local index target actual_sha anland_changed=false operation_changed=false
     local -A selected=()
     for index in "${!ASSET_NAMES[@]}"; do
-        asset_selected "${ASSET_ROLES[$index]}" || continue
+        asset_selected "${ASSET_ROLES[$index]}" "${ASSET_NAMES[$index]}" || continue
         target="${ASSET_TARGETS[$index]}"
         if [[ -f "$target" && ! -L "$target" ]]; then
             actual_sha="$(sha256sum "$target" | awk '{print $1}')"
@@ -906,16 +908,35 @@ select_updates() {
         SELECTED_INDEXES+=("$index")
         selected["$index"]=1
         case "${ASSET_NAMES[$index]}" in
-            install-anland-*.sh|lib/*) anland_changed=true ;;
+            install-anland-*.sh|lib/anland-*.sh) anland_changed=true; operation_changed=true ;;
+            droidspaces-tui.sh|droidspaces-gpu.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|lib/operation-common.sh)
+                operation_changed=true
+                ;;
+            lib/*) anland_changed=true ;;
         esac
     done
     # Entry scripts and their sourced libraries form one update/rollback group.
     if [[ "$anland_changed" == true ]]; then
         for index in "${!ASSET_NAMES[@]}"; do
+            asset_selected "${ASSET_ROLES[$index]}" "${ASSET_NAMES[$index]}" || continue
             case "${ASSET_NAMES[$index]}" in
                 install-anland-*.sh|lib/*)
                     [[ -z "${selected[$index]+present}" ]] || continue
                     SELECTED_INDEXES+=("$index")
+                    selected["$index"]=1
+                    ;;
+            esac
+        done
+    fi
+    if [[ "$operation_changed" == true ]]; then
+        for index in "${!ASSET_NAMES[@]}"; do
+            asset_selected "${ASSET_ROLES[$index]}" "${ASSET_NAMES[$index]}" || continue
+            case "${ASSET_NAMES[$index]}" in
+                droidspaces-tui.sh|droidspaces-gpu.sh|install-*.sh|lib/operation-common.sh)
+                    [[ "${ASSET_NAMES[$index]}" != install-tui.sh ]] || continue
+                    [[ -z "${selected[$index]+present}" ]] || continue
+                    SELECTED_INDEXES+=("$index")
+                    selected["$index"]=1
                     ;;
             esac
         done

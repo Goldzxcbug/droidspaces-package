@@ -18,7 +18,7 @@ curl -fLO https://cnb.cool/goldzxcbug/droidspaces-package/-/releases/download/Go
 sudo bash install-tui.sh --source cnb
 ```
 
-安装后运行 `droidspaces-tui`，别名为 `dstui`、`ds-tui`。`install-tui.sh` 保持独立可运行，下载并校验完整压缩包；TUI 更新时临时下载并执行该引导器。Anland 共享库安装在 `/usr/local/lib/droidspaces/tui/`。
+安装后运行 `droidspaces-tui`，别名为 `dstui`、`ds-tui`。`install-tui.sh` 保持独立可运行，下载并校验完整压缩包；TUI 更新时临时下载并执行该引导器。共享函数库安装在 `/usr/local/lib/droidspaces/tui/`。
 
 ```bash
 droidspaces-tui
@@ -118,7 +118,8 @@ droidspaces-video.sh --interval 2 --no-color
 | `droidspaces-gpu.sh`、`droidspaces-video.sh` | GPU 配置与视频会话监控。 |
 | `install-tui.sh` | TUI 安装、更新、校验和失败恢复。 |
 | `install-anland-*.sh` | 各 Anland 组件的配置和专用安装、卸载步骤。 |
-| `lib/anland-common.sh` | 七个 Anland 安装器共用的事务、下载、校验、平台和包锁函数。 |
+| `lib/operation-common.sh` | TUI、GPU 配置与各组件安装器共用的修改锁、日志、阶段状态、备份和恢复函数（`install-tui.sh` 独立内联副本；Mesa、Hangover Wine 与 Wine 字体独立 Release 资产由 `scripts/render-standalone-installer.sh` 在发布时内联）。 |
+| `lib/anland-common.sh` | 七个 Anland 安装器共用的下载、校验、平台和包锁函数（自动加载 `lib/operation-common.sh`）。 |
 | `lib/anland-archive-common.sh` | 六个归档安装器共用的函数。 |
 | `lib/anland-compositor-common.sh` | Niri、Hyprland、Mango、Denial 共用的函数。 |
 | `install-mesa.sh`、`install-hangover-wine.sh`、`install-winefonts.sh` | Mesa、Wine 和字体维护。 |
