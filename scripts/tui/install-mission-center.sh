@@ -24,6 +24,8 @@ readonly CNB_RELEASE_URL="https://cnb.cool"
 readonly MAX_MANIFEST_BYTES=$((1024 * 1024))
 readonly MAX_PACKAGE_BYTES=$((128 * 1024 * 1024))
 readonly COMPONENT_STATE_DIR="${DROIDSPACES_COMPONENT_STATE_DIR:-/var/lib/droidspaces-tui/components}"
+readonly DESKTOP_ENTRY_NAME="io.missioncenter.MissionCenter.desktop"
+readonly DESKTOP_ENTRY_SOURCE="/usr/share/applications/${DESKTOP_ENTRY_NAME}"
 
 UI_LANG=en
 DOWNLOAD_SOURCE=""
@@ -43,6 +45,11 @@ RELEASE_METADATA=""
 APT_TEMPORARY_HOLDS=()
 BOOTSTRAP_PACKAGES=()
 UNINSTALL=false
+TARGET_USER=""
+TARGET_USER_EXPLICIT=false
+TARGET_GROUP=""
+TARGET_HOME=""
+FIRST_INSTALL=false
 
 detect_language() {
     local locale_name="${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}"
@@ -70,42 +77,58 @@ die() {
 
 usage() {
     cat <<EOF
-$(msg '用法' 'Usage'): $0 [--1|--2|--3|--uninstall]
+$(msg '用法' 'Usage'): $0 [--1|--2|--3|--uninstall] [--user USER]
 
   $(msg '不带参数：测试三个下载源的延迟后交互选择' 'No option: test all three sources, then choose interactively')
-  --1, -1      GitHub
-  --2, -2      gh-proxy.com
-  --3, -3      CNB
-  --uninstall  $(msg '卸载 Mission Center 软件包' 'Uninstall the Mission Center package')
+  --1, -1       GitHub
+  --2, -2       gh-proxy.com
+  --3, -3       CNB
+  --user USER   $(msg '指定放置桌面快捷方式的用户（首次安装时生效）' 'Specify the desktop user for the first-install desktop shortcut')
+  --uninstall   $(msg '卸载 Mission Center 软件包' 'Uninstall the Mission Center package')
 EOF
 }
 
 parse_arguments() {
-    local argument
-    for argument in "$@"; do
-        case "$argument" in
+    while (($# > 0)); do
+        case "$1" in
             -1|--1)
                 DOWNLOAD_SOURCE=1
                 SKIP_SOURCE_PROBE=true
+                shift
                 ;;
             -2|--2)
                 DOWNLOAD_SOURCE=2
                 SKIP_SOURCE_PROBE=true
+                shift
                 ;;
             -3|--3)
                 DOWNLOAD_SOURCE=3
                 SKIP_SOURCE_PROBE=true
+                shift
+                ;;
+            --user)
+                (($# >= 2)) || die "--user 缺少用户名。" "--user requires a username."
+                TARGET_USER="$2"
+                TARGET_USER_EXPLICIT=true
+                shift 2
+                ;;
+            --user=*)
+                TARGET_USER="${1#*=}"
+                [[ -n "$TARGET_USER" ]] || die "--user 缺少用户名。" "--user requires a username."
+                TARGET_USER_EXPLICIT=true
+                shift
                 ;;
             --uninstall)
                 UNINSTALL=true
+                shift
                 ;;
             -h|--help)
                 usage
                 exit 0
                 ;;
             *)
-                die "不支持的参数：$argument。请使用 --1、--2、--3 或 --uninstall。" \
-                    "Unsupported argument: $argument. Use --1, --2, --3, or --uninstall."
+                die "不支持的参数：$1。请使用 --1、--2、--3、--user USER 或 --uninstall。" \
+                    "Unsupported argument: $1. Use --1, --2, --3, --user USER, or --uninstall."
                 ;;
         esac
     done
@@ -720,6 +743,147 @@ install_package() {
     esac
 }
 
+is_mission_center_installed() {
+    if [[ -x /usr/bin/missioncenter || -f "$COMPONENT_STATE_DIR/mission-center.version" ]]; then
+        return 0
+    fi
+    case "$PACKAGE_KIND" in
+        deb)
+            command -v dpkg-query >/dev/null 2>&1 && \
+                dpkg-query -W -f='${db:Status-Abbrev}\n' mission-center 2>/dev/null | grep -qE '^.i $'
+            ;;
+        rpm)
+            command -v rpm >/dev/null 2>&1 && rpm -q mission-center >/dev/null 2>&1
+            ;;
+        arch)
+            command -v pacman >/dev/null 2>&1 && pacman -Q mission-center >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_target_user() {
+    local candidate="" passwd_entry=""
+
+    if [[ -z "$TARGET_USER" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        TARGET_USER="$SUDO_USER"
+    fi
+
+    if [[ -z "$TARGET_USER" ]]; then
+        candidate="$(logname 2>/dev/null || true)"
+        if [[ -n "$candidate" && "$candidate" != "root" ]]; then
+            TARGET_USER="$candidate"
+        fi
+    fi
+
+    if [[ -z "$TARGET_USER" ]]; then
+        TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
+    fi
+
+    if [[ -z "$TARGET_USER" ]]; then
+        return 1
+    fi
+
+    if [[ ! "$TARGET_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+        if [[ "$TARGET_USER_EXPLICIT" == true ]]; then
+            die "用户名格式无效：$TARGET_USER。" "Invalid username: $TARGET_USER."
+        fi
+        return 1
+    fi
+
+    if ! passwd_entry="$(getent passwd "$TARGET_USER" 2>/dev/null)"; then
+        if [[ "$TARGET_USER_EXPLICIT" == true ]]; then
+            die "用户不存在：$TARGET_USER。" "User does not exist: $TARGET_USER."
+        fi
+        return 1
+    fi
+
+    TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || true)"
+    TARGET_HOME="$(cut -d: -f6 <<< "$passwd_entry")"
+    if [[ -z "$TARGET_GROUP" || -z "$TARGET_HOME" || ! -d "$TARGET_HOME" ]]; then
+        if [[ "$TARGET_USER_EXPLICIT" == true ]]; then
+            die "用户主目录不存在：${TARGET_HOME:-未知}。" \
+                "User home directory does not exist: ${TARGET_HOME:-unknown}."
+        fi
+        return 1
+    fi
+    return 0
+}
+
+resolve_target_desktop_dir() {
+    local user_dirs_file="$TARGET_HOME/.config/user-dirs.dirs"
+    local configured_dir="" resolved_dir=""
+
+    if [[ -r "$user_dirs_file" ]]; then
+        configured_dir="$(sed -n 's/^[[:space:]]*XDG_DESKTOP_DIR="\([^"]*\)".*/\1/p' "$user_dirs_file" | tail -n 1)"
+        if [[ -n "$configured_dir" ]]; then
+            resolved_dir="${configured_dir/\$HOME/$TARGET_HOME}"
+            resolved_dir="${resolved_dir%/}"
+            if [[ "$resolved_dir" == "$TARGET_HOME/"* && "$resolved_dir" != *..* ]]; then
+                printf '%s\n' "$resolved_dir"
+                return 0
+            fi
+        fi
+    fi
+
+    if [[ -d "$TARGET_HOME/Desktop" ]]; then
+        printf '%s\n' "$TARGET_HOME/Desktop"
+    elif [[ -d "$TARGET_HOME/桌面" ]]; then
+        printf '%s\n' "$TARGET_HOME/桌面"
+    else
+        printf '%s\n' "$TARGET_HOME/Desktop"
+    fi
+}
+
+install_desktop_shortcut() {
+    local desktop_dir desktop_shortcut
+
+    [[ "$FIRST_INSTALL" == true ]] || return 0
+
+    if [[ ! -f "$DESKTOP_ENTRY_SOURCE" ]]; then
+        log "未找到应用桌面入口 ${DESKTOP_ENTRY_SOURCE}，跳过创建桌面快捷方式。" \
+            "Application desktop entry ${DESKTOP_ENTRY_SOURCE} not found; skipping desktop shortcut."
+        return 0
+    fi
+
+    if ! resolve_target_user; then
+        log "未检测到桌面普通用户，跳过创建桌面快捷方式。" \
+            "No desktop user detected; skipping desktop shortcut."
+        return 0
+    fi
+
+    desktop_dir="$(resolve_target_desktop_dir)"
+    desktop_shortcut="${desktop_dir}/${DESKTOP_ENTRY_NAME}"
+
+    install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$desktop_dir"
+    if [[ -L "$desktop_shortcut" ]]; then
+        rm -f -- "$desktop_shortcut"
+    fi
+    install -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" \
+        "$DESKTOP_ENTRY_SOURCE" "$desktop_shortcut"
+
+    log "首次安装已为用户 ${TARGET_USER} 创建桌面快捷方式：${desktop_shortcut}" \
+        "Created first-install desktop shortcut for ${TARGET_USER}: ${desktop_shortcut}"
+}
+
+remove_desktop_shortcut() {
+    local desktop_dir candidate
+
+    resolve_target_user || return 0
+    desktop_dir="$(resolve_target_desktop_dir)"
+
+    for candidate in \
+        "${desktop_dir}/${DESKTOP_ENTRY_NAME}" \
+        "${TARGET_HOME}/Desktop/${DESKTOP_ENTRY_NAME}" \
+        "${TARGET_HOME}/桌面/${DESKTOP_ENTRY_NAME}"; do
+        if [[ -e "$candidate" || -L "$candidate" ]]; then
+            rm -f -- "$candidate"
+        fi
+    done
+}
+
 record_component_version() {
     ds_operation_phase verify
     local version="$1" state_file="$COMPONENT_STATE_DIR/mission-center.version" temporary_file
@@ -764,6 +928,7 @@ uninstall_mission_center() {
             ;;
     esac
     rm -f -- "$COMPONENT_STATE_DIR/mission-center.version" "$COMPONENT_STATE_DIR/mission-center.packages.tsv"
+    remove_desktop_shortcut
     log "Mission Center 已卸载。" "Mission Center was uninstalled."
 }
 
@@ -773,11 +938,19 @@ main() {
     validate_release_settings
     detect_target
     require_root "$@"
+    if [[ "$TARGET_USER_EXPLICIT" == true ]]; then
+        resolve_target_user
+    fi
     ds_operation_begin mission-center
     ds_operation_snapshot_installer_config
     if [[ "$UNINSTALL" == true ]]; then
         uninstall_mission_center
         return
+    fi
+    if is_mission_center_installed; then
+        FIRST_INSTALL=false
+    else
+        FIRST_INSTALL=true
     fi
     protect_system_packages
     select_download_source
@@ -791,9 +964,10 @@ main() {
         die "安装事务完成，但找不到 missioncenter 可执行文件。" \
             "The package transaction completed, but missioncenter binaries were not found."
     fi
+    install_desktop_shortcut
     record_component_version "$PACKAGE_VERSION"
-    log "Mission Center 安装完成（$PACKAGE_VERSION）。可从应用菜单双击启动或运行 missioncenter。" \
-        "Mission Center installation complete ($PACKAGE_VERSION). Launch from the application menu or run missioncenter."
+    log "Mission Center 安装完成（$PACKAGE_VERSION）。可从应用菜单、桌面快捷方式启动或运行 missioncenter。" \
+        "Mission Center installation complete ($PACKAGE_VERSION). Launch from the application menu or desktop shortcut, or run missioncenter."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
