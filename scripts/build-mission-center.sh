@@ -386,7 +386,8 @@ build_and_stage() {
 package_deb() {
   local short_sha deb_version deb_root shlib_work shlibs_depends installed_size deb_file
   short_sha="${MC_COMMIT:0:7}"
-  deb_version="${MC_BASE_VERSION}+droidspaces.${short_sha}-1~${BUILD_TARGET}"
+  # 仅使用 GitHub Release 不会改写的字符（避免 + / ~ 被静默替换为 .）。
+  deb_version="${MC_BASE_VERSION}.droidspaces.${short_sha}-1.${BUILD_TARGET}"
   deb_root="/tmp/mission-center-deb"
   shlib_work="/tmp/mission-center-shlibdeps"
 

@@ -435,7 +435,14 @@ jobs:
 
           uploads=("$standalone_installer")
           for target in "${updated_targets[@]}"; do
-            uploads+=("$release_dir/${assets[$target]}")
+            asset="${assets[$target]}"
+            case "$asset" in
+              *[!A-Za-z0-9._-]*)
+                echo "资产文件名包含会被 GitHub Release 改写的字符：$asset" >&2
+                exit 1
+                ;;
+            esac
+            uploads+=("$release_dir/$asset")
           done
 
           if [ "$release_exists" = true ]; then
