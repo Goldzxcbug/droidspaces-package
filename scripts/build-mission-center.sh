@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 在目标 ARM64 发行版容器内原生编译并打包 Mission Center。
+# 仅负责现代原生动态链接目标（ubuntu2604、fedora44、fedora45、arch）。
+
+: "${BUILD_TARGET:?缺少 BUILD_TARGET}"
+: "${MC_REPO:?缺少 MC_REPO}"
+: "${MC_COMMIT:?缺少 MC_COMMIT}"
+: "${MC_VERSION:?缺少 MC_VERSION}"
+: "${MC_BASE_VERSION:?缺少 MC_BASE_VERSION}"
+
+readonly RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+readonly JOBS="${JOBS:-$(nproc)}"
+readonly OUTPUT_ROOT="${OUTPUT_ROOT:-/build}"
+readonly CARGO_CACHE_DIR="${CARGO_CACHE_DIR:-/cargo-cache}"
+readonly SRC_DIR="/tmp/mission-center"
+readonly BUILD_DIR="$SRC_DIR/_build"
+readonly STAGE_DIR="/tmp/mission-center-stage"
+readonly PKG_DIR="$OUTPUT_ROOT/packages"
+
+log() {
+  printf '[mission-center:%s] %s\n' "$BUILD_TARGET" "$*"
+}
+
+die() {
+  printf '[mission-center:%s] error: %s\n' "$BUILD_TARGET" "$*" >&2
+  exit 1
+}
+
+[[ "$(uname -m)" == aarch64 ]] || die "必须在原生 aarch64 容器内运行，当前架构：$(uname -m)"
+
+install_build_deps() {
+  case "$BUILD_TARGET" in
+    ubuntu2604)
+      # shellcheck disable=SC1091
+      source /run/retry-apt-update.sh
+      configure_ubuntu_apt_https
+      retry_apt_update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        binutils \
+        blueprint-compiler \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        desktop-file-utils \
+        dpkg-dev \
+        fakeroot \
+        file \
+        gettext \
+        git \
+        libadwaita-1-dev \
+        libdbus-1-dev \
+        libdrm-dev \
+        libgbm-dev \
+        libudev-dev \
+        lld \
+        meson \
+        ninja-build \
+        patch \
+        pkg-config \
+        python3 \
+        python3-gi \
+        xz-utils
+      ;;
+    fedora44|fedora45)
+      dnf install -y --setopt=install_weak_deps=False \
+        blueprint-compiler \
+        ca-certificates \
+        cmake \
+        curl \
+        desktop-file-utils \
+        file \
+        findutils \
+        gcc \
+        gcc-c++ \
+        gettext \
+        git \
+        libadwaita-devel \
+        dbus-devel \
+        libdrm-devel \
+        mesa-libgbm-devel \
+        systemd-devel \
+        lld \
+        make \
+        meson \
+        ninja-build \
+        patch \
+        pkgconfig \
+        python3 \
+        python3-gobject-base \
+        rpm-build \
+        rpmdevtools \
+        tar \
+        xz
+      ;;
+    arch)
+      pacman -Syu --noconfirm
+      pacman -S --noconfirm --needed \
+        base-devel \
+        blueprint-compiler \
+        ca-certificates \
+        cmake \
+        curl \
+        dbus \
+        desktop-file-utils \
+        file \
+        gettext \
+        git \
+        libadwaita \
+        libdrm \
+        lld \
+        mesa \
+        meson \
+        ninja \
+        patch \
+        pkgconf \
+        python \
+        python-gobject \
+        sudo \
+        systemd-libs
+      ;;
+    *)
+      die "不支持的原生构建目标：$BUILD_TARGET"
+      ;;
+  esac
+
+  if ! command -v python >/dev/null 2>&1; then
+    ln -sf "$(command -v python3)" /usr/local/bin/python
+  fi
+}
+
+install_rust_toolchain() {
+  export RUSTUP_HOME="/tmp/rustup"
+  export CARGO_HOME="/tmp/cargo"
+  mkdir -p "$RUSTUP_HOME" "$CARGO_HOME" "$CARGO_CACHE_DIR"
+
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- --profile=minimal --default-toolchain="$RUST_TOOLCHAIN" -y --no-modify-path
+
+  export PATH="$CARGO_HOME/bin:$PATH"
+  rustc --version
+  cargo --version
+}
+
+checkout_source() {
+  rm -rf "$SRC_DIR"
+  git init --quiet "$SRC_DIR"
+  git -C "$SRC_DIR" remote add origin "$MC_REPO"
+  git -C "$SRC_DIR" fetch --quiet --depth=1 origin "$MC_COMMIT"
+  git -C "$SRC_DIR" checkout --quiet --detach FETCH_HEAD
+  [[ "$(git -C "$SRC_DIR" rev-parse HEAD)" == "$MC_COMMIT" ]] || die "源码提交校验失败"
+
+  git -C "$SRC_DIR" submodule update --init --recursive --depth=1
+  log "源码与子模块检出完成：$(git -C "$SRC_DIR" rev-parse --short HEAD)"
+}
+
+build_and_stage() {
+  rm -rf "$BUILD_DIR" "$STAGE_DIR"
+  mkdir -p "$STAGE_DIR" "$CARGO_CACHE_DIR"
+
+  # 通过环境变量覆盖 codegen-units 以跑满多核，零源码改动。
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+  export CARGO_BUILD_JOBS="$JOBS"
+  export CARGO_NET_RETRY=10
+  export LANG=C.UTF-8
+  export LC_ALL=C.UTF-8
+
+  log "配置 Meson 构建目录（version=$MC_VERSION）"
+  meson setup "$BUILD_DIR" "$SRC_DIR" \
+    --prefix=/usr \
+    --buildtype=release \
+    -Dversion="$MC_VERSION"
+
+  # 复用持久化 Cargo 缓存目录，避免每次重新下载 crates。
+  mkdir -p "$BUILD_DIR/subprojects/magpie"
+  rm -rf "$BUILD_DIR/cargo-home" "$BUILD_DIR/subprojects/magpie/cargo-home"
+  ln -s "$CARGO_CACHE_DIR" "$BUILD_DIR/cargo-home"
+  ln -s "$CARGO_CACHE_DIR" "$BUILD_DIR/subprojects/magpie/cargo-home"
+
+  log "开始编译 Mission Center 与 Magpie（jobs=$JOBS, codegen-units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS）"
+  ninja -C "$BUILD_DIR" -j "$JOBS"
+
+  log "安装到临时打包根目录：$STAGE_DIR"
+  DESTDIR="$STAGE_DIR" ninja -C "$BUILD_DIR" install
+
+  # 避免把运行期生成的 gschemas.compiled 打包进系统包，防止与系统 glib 冲突。
+  rm -f "$STAGE_DIR/usr/share/glib-2.0/schemas/gschemas.compiled"
+
+  # 验证核心产物完整存在且为 aarch64 ELF。
+  local bin
+  for bin in "$STAGE_DIR/usr/bin/missioncenter" "$STAGE_DIR/usr/bin/missioncenter-magpie"; do
+    [[ -x "$bin" ]] || die "缺少可执行文件：$bin"
+    file "$bin" | grep -q 'ARM aarch64' || die "二进制不是 aarch64：$bin"
+    strip --strip-unneeded "$bin" || true
+  done
+
+  for required in \
+    "$STAGE_DIR/usr/share/applications/io.missioncenter.MissionCenter.desktop" \
+    "$STAGE_DIR/usr/share/glib-2.0/schemas/io.missioncenter.MissionCenter.gschema.xml" \
+    "$STAGE_DIR/usr/share/missioncenter/missioncenter.gresource" \
+    "$STAGE_DIR/usr/share/missioncenter/hw.db"; do
+    [[ -f "$required" ]] || die "缺少安装文件：$required"
+  done
+
+  # 随包附带 GPL-3.0 许可证与容器适配说明。
+  install -d "$STAGE_DIR/usr/share/doc/mission-center"
+  install -m 0644 "$SRC_DIR/COPYING" "$STAGE_DIR/usr/share/doc/mission-center/COPYING"
+  if [[ -f "$SRC_DIR/CONTAINER_COMPAT.md" ]]; then
+    install -m 0644 "$SRC_DIR/CONTAINER_COMPAT.md" "$STAGE_DIR/usr/share/doc/mission-center/CONTAINER_COMPAT.md"
+  fi
+}
+
+package_deb() {
+  local short_sha deb_version deb_root shlib_work shlibs_depends installed_size deb_file
+  short_sha="${MC_COMMIT:0:7}"
+  deb_version="${MC_BASE_VERSION}+droidspaces.${short_sha}-1~ubuntu2604"
+  deb_root="/tmp/mission-center-deb"
+  shlib_work="/tmp/mission-center-shlibdeps"
+
+  rm -rf "$deb_root" "$shlib_work"
+  mkdir -p "$deb_root/DEBIAN" "$shlib_work/debian" "$PKG_DIR"
+  cp -a "$STAGE_DIR/." "$deb_root/"
+
+  # 构造最小 debian/control 供 dpkg-shlibdeps 解析运行期共享库依赖。
+  cat > "$shlib_work/debian/control" <<'CONTROL'
+Source: mission-center
+Section: utils
+Priority: optional
+Maintainer: Droidspaces Packaging <noreply@github.com>
+
+Package: mission-center
+Architecture: arm64
+Description: Monitor system resource usage (Droidspaces container edition)
+CONTROL
+
+  shlibs_depends="$(
+    cd "$shlib_work"
+    dpkg-shlibdeps -O \
+      "$deb_root/usr/bin/missioncenter" \
+      "$deb_root/usr/bin/missioncenter-magpie" \
+      | sed -n 's/^shlibs:Depends=//p'
+  )"
+  [[ -n "$shlibs_depends" ]] || die "dpkg-shlibdeps 未能解析到运行期依赖"
+  log "解析到运行期共享库依赖：$shlibs_depends"
+
+  installed_size="$(du -sk "$deb_root/usr" | awk '{print $1}')"
+
+  cat > "$deb_root/DEBIAN/control" <<EOF
+Package: mission-center
+Version: ${deb_version}
+Architecture: arm64
+Maintainer: Droidspaces Packaging <noreply@github.com>
+Section: utils
+Priority: optional
+Installed-Size: ${installed_size}
+Depends: ${shlibs_depends}, hicolor-icon-theme, adwaita-icon-theme
+Recommends: dmidecode, mesa-utils, vulkan-tools
+Provides: missioncenter
+Conflicts: missioncenter
+Replaces: missioncenter
+Homepage: https://github.com/Goldzxcbug/mission-center
+Description: Monitor CPU, Memory, Disk, Network, GPU, Battery and NPU usage
+ Mission Center is a GTK4 / libadwaita system monitor powered by Magpie.
+ This Droidspaces build includes container and Android ARM64 SoC hardware
+ compatibility fallbacks (Qualcomm Adreno KGSL, UFS/loop rootfs disks,
+ sysfs Wi-Fi/thermal, Android power_supply and Hexagon NPU).
+EOF
+
+  cat > "$deb_root/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if command -v glib-compile-schemas >/dev/null 2>&1 && [ -d /usr/share/glib-2.0/schemas ]; then
+  glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+POSTINST
+
+  cat > "$deb_root/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+if command -v glib-compile-schemas >/dev/null 2>&1 && [ -d /usr/share/glib-2.0/schemas ]; then
+  glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+POSTRM
+
+  chmod 0755 "$deb_root/DEBIAN/postinst" "$deb_root/DEBIAN/postrm"
+
+  deb_file="$PKG_DIR/mission-center_${deb_version}_arm64.deb"
+  dpkg-deb --root-owner-group --build -Zxz "$deb_root" "$deb_file"
+
+  log "校验 .deb 元数据与文件清单"
+  dpkg-deb --info "$deb_file"
+  dpkg-deb --contents "$deb_file" | head -n 40
+
+  log "在容器内做 APT 实装冒烟测试"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$deb_file"
+  /usr/bin/missioncenter-magpie --help >/dev/null
+  test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
+  test -f /usr/share/glib-2.0/schemas/gschemas.compiled
+}
+
+package_rpm() {
+  local short_sha rpm_top spec_file rpm_file
+  short_sha="${MC_COMMIT:0:7}"
+  rpm_top="/tmp/mission-center-rpmbuild"
+  spec_file="$rpm_top/SPECS/mission-center.spec"
+
+  rm -rf "$rpm_top"
+  mkdir -p "$rpm_top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} "$PKG_DIR"
+  tar -C "$STAGE_DIR" -cf "$rpm_top/SOURCES/mission-center-stage.tar" .
+
+  cat > "$spec_file" <<EOF
+%global debug_package %{nil}
+
+Name:           mission-center
+Version:        ${MC_BASE_VERSION}
+Release:        1.droidspaces.${short_sha}%{?dist}
+Summary:        Monitor system resource usage (Droidspaces container edition)
+License:        GPL-3.0-or-later
+URL:            https://github.com/Goldzxcbug/mission-center
+Source0:        mission-center-stage.tar
+Requires:       hicolor-icon-theme
+Requires:       adwaita-icon-theme
+Provides:       missioncenter = %{version}-%{release}
+Conflicts:      missioncenter
+
+%description
+Mission Center is a GTK4 / libadwaita system monitor powered by Magpie,
+built with Droidspaces container and Android ARM64 SoC hardware support.
+
+%prep
+%setup -q -c -T
+
+%install
+tar -xf %{SOURCE0} -C %{buildroot}
+
+%files
+/usr/bin/missioncenter
+/usr/bin/missioncenter-magpie
+/usr/share/applications/io.missioncenter.MissionCenter.desktop
+/usr/share/glib-2.0/schemas/io.missioncenter.MissionCenter.gschema.xml
+/usr/share/icons/hicolor
+/usr/share/locale
+/usr/share/metainfo/io.missioncenter.MissionCenter.metainfo.xml
+/usr/share/missioncenter
+/usr/share/doc/mission-center
+
+%post
+glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || :
+update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+
+%postun
+glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || :
+update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+EOF
+
+  rpmbuild --define "_topdir $rpm_top" -bb "$spec_file"
+  rpm_file="$(find "$rpm_top/RPMS/aarch64" -maxdepth 1 -type f -name 'mission-center-*.rpm' | head -n 1)"
+  [[ -f "$rpm_file" ]] || die "未生成 RPM 软件包"
+  cp -a "$rpm_file" "$PKG_DIR/"
+
+  log "在容器内做 DNF 实装冒烟测试"
+  dnf install -y --setopt=install_weak_deps=False "$PKG_DIR/$(basename "$rpm_file")"
+  /usr/bin/missioncenter-magpie --help >/dev/null
+  test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
+}
+
+package_arch() {
+  local short_sha pkg_work pkg_file
+  short_sha="${MC_COMMIT:0:7}"
+  pkg_work="/tmp/mission-center-archpkg"
+
+  rm -rf "$pkg_work"
+  mkdir -p "$pkg_work" "$PKG_DIR"
+  tar -C "$STAGE_DIR" -cf "$pkg_work/mission-center-stage.tar" .
+
+  cat > "$pkg_work/PKGBUILD" <<EOF
+pkgname=mission-center
+pkgver=${MC_BASE_VERSION}.droidspaces.${short_sha}
+pkgrel=1
+pkgdesc='Monitor system resource usage (Droidspaces container edition)'
+arch=('aarch64')
+url='https://github.com/Goldzxcbug/mission-center'
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'libdrm' 'mesa' 'systemd-libs' 'dbus' 'hicolor-icon-theme' 'adwaita-icon-theme')
+provides=('missioncenter')
+conflicts=('missioncenter')
+options=('!strip' '!debug')
+source=('mission-center-stage.tar')
+sha256sums=('SKIP')
+
+package() {
+  tar -xf "\$srcdir/mission-center-stage.tar" -C "\$pkgdir"
+}
+EOF
+
+  id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+  chown -R builder:builder "$pkg_work"
+  su -s /bin/bash builder -c "cd '$pkg_work' && makepkg -f --noconfirm"
+
+  pkg_file="$(find "$pkg_work" -maxdepth 1 -type f -name 'mission-center-*.pkg.tar.*' | head -n 1)"
+  [[ -f "$pkg_file" ]] || die "未生成 Arch 软件包"
+  cp -a "$pkg_file" "$PKG_DIR/"
+
+  log "在容器内做 Pacman 实装冒烟测试"
+  pacman -U --noconfirm "$PKG_DIR/$(basename "$pkg_file")"
+  /usr/bin/missioncenter-magpie --help >/dev/null
+  test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
+}
+
+finalize_outputs() {
+  local build_time asset_arch archive_name bundle_root
+  build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  case "$BUILD_TARGET" in
+    ubuntu2604) asset_arch=arm64 ;;
+    fedora44|fedora45|arch) asset_arch=aarch64 ;;
+  esac
+
+  {
+    printf 'format=1\n'
+    printf 'target=%s\n' "$BUILD_TARGET"
+    printf 'architecture=%s\n' "$(uname -m)"
+    printf 'mission_center_repo=%s\n' "$MC_REPO"
+    printf 'mission_center_commit=%s\n' "$MC_COMMIT"
+    printf 'mission_center_version=%s\n' "$MC_VERSION"
+    printf 'build_time=%s\n' "$build_time"
+  } > "$PKG_DIR/.mission-center-build-info"
+
+  (
+    cd "$PKG_DIR"
+    shopt -s nullglob
+    local -a pkg_files=(mission-center_*.deb mission-center-*.rpm mission-center-*.pkg.tar.*)
+    [[ "${#pkg_files[@]}" -gt 0 ]] || die "未找到待校验的软件包文件"
+    sha256sum "${pkg_files[@]}" .mission-center-build-info > SHA256SUMS
+  )
+
+  bundle_root="/tmp/mission-center-bundle"
+  rm -rf "$bundle_root"
+  mkdir -p "$bundle_root/mission-center-packages/$BUILD_TARGET"
+  cp -a "$PKG_DIR/." "$bundle_root/mission-center-packages/$BUILD_TARGET/"
+
+  archive_name="mission-center-${BUILD_TARGET}-${MC_VERSION}-${asset_arch}.tar.gz"
+  tar -C "$bundle_root" -czf "$OUTPUT_ROOT/$archive_name" mission-center-packages
+  log "产物归档完成：$OUTPUT_ROOT/$archive_name"
+  ls -lh "$OUTPUT_ROOT/$archive_name" "$PKG_DIR"
+}
+
+main() {
+  mkdir -p "$OUTPUT_ROOT" "$PKG_DIR"
+  install_build_deps
+  install_rust_toolchain
+  checkout_source
+  build_and_stage
+
+  case "$BUILD_TARGET" in
+    ubuntu2604) package_deb ;;
+    fedora44|fedora45) package_rpm ;;
+    arch) package_arch ;;
+  esac
+
+  finalize_outputs
+}
+
+main "$@"
