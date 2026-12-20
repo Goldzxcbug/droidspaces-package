@@ -456,6 +456,9 @@ finalize_outputs() {
 
   archive_name="mission-center-${BUILD_TARGET}-${MC_VERSION}-${asset_arch}.tar.gz"
   tar -C "$bundle_root" -czf "$OUTPUT_ROOT/$archive_name" mission-center-packages
+  if [[ -d "$CARGO_CACHE_DIR" ]]; then
+    chmod -R a+rX "$CARGO_CACHE_DIR" 2>/dev/null || true
+  fi
   log "产物归档完成：$OUTPUT_ROOT/$archive_name"
   ls -lh "$OUTPUT_ROOT/$archive_name" "$PKG_DIR"
 }
