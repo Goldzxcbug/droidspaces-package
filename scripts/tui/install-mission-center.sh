@@ -153,15 +153,34 @@ detect_target() {
             ASSET_PREFIX='mission-center-arch-'
             ASSET_SUFFIX='-aarch64.pkg.tar.zst'
             ;;
+        debian)
+            case "$version_id" in
+                13*)
+                    TARGET=debian13
+                    TARGET_LABEL='Debian 13'
+                    ;;
+                *)
+                    die "不支持当前系统 $system_name。Mission Center 原生包目前支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 和 Arch Linux。" \
+                        "Unsupported system: $system_name. Native Mission Center packages currently support Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux."
+                    ;;
+            esac
+            PACKAGE_KIND=deb
+            ASSET_PREFIX="mission-center-${TARGET}_"
+            ASSET_SUFFIX='_arm64.deb'
+            ;;
         ubuntu)
             case "$version_id" in
+                25.10*)
+                    TARGET=ubuntu2510
+                    TARGET_LABEL='Ubuntu 25.10'
+                    ;;
                 26.04*)
                     TARGET=ubuntu2604
                     TARGET_LABEL='Ubuntu 26.04'
                     ;;
                 *)
-                    die "不支持当前系统 $system_name。Mission Center 原生包目前支持 Ubuntu 26.04、Fedora 44/45 和 Arch Linux。" \
-                        "Unsupported system: $system_name. Native Mission Center packages currently support Ubuntu 26.04, Fedora 44/45, and Arch Linux."
+                    die "不支持当前系统 $system_name。Mission Center 原生包目前支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 和 Arch Linux。" \
+                        "Unsupported system: $system_name. Native Mission Center packages currently support Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux."
                     ;;
             esac
             PACKAGE_KIND=deb
@@ -170,11 +189,12 @@ detect_target() {
             ;;
         fedora)
             case "$version_id" in
+                43*) TARGET=fedora43; TARGET_LABEL='Fedora 43' ;;
                 44*) TARGET=fedora44; TARGET_LABEL='Fedora 44' ;;
                 45*) TARGET=fedora45; TARGET_LABEL='Fedora 45' ;;
                 *)
-                    die "不支持当前系统 $system_name。Mission Center 原生包目前支持 Ubuntu 26.04、Fedora 44/45 和 Arch Linux。" \
-                        "Unsupported system: $system_name. Native Mission Center packages currently support Ubuntu 26.04, Fedora 44/45, and Arch Linux."
+                    die "不支持当前系统 $system_name。Mission Center 原生包目前支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 和 Arch Linux。" \
+                        "Unsupported system: $system_name. Native Mission Center packages currently support Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux."
                     ;;
             esac
             PACKAGE_KIND=rpm
@@ -182,8 +202,8 @@ detect_target() {
             ASSET_SUFFIX='.aarch64.rpm'
             ;;
         *)
-            die "不支持当前系统 $system_name。仅支持 Ubuntu 26.04、Fedora 44/45 和 Arch Linux。" \
-                "Unsupported system: $system_name. Supported systems: Ubuntu 26.04, Fedora 44/45, and Arch Linux."
+            die "不支持当前系统 $system_name。仅支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 和 Arch Linux。" \
+                "Unsupported system: $system_name. Supported systems: Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux."
             ;;
     esac
 

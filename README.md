@@ -11,7 +11,7 @@
 | Mesa + 视频编解码（VA-API） | `mesa-for-android-container` | Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | `install-mesa.sh` |
 | Hangover Wine | `hangover-wine-packages` | Ubuntu 24.04/25.10/26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每周日 10:00（UTC+8）/ 手动 | `install-hangover-wine.sh` |
 | Wine 开源替代字体 | `winefonts` | 通用（与发行版无关） | 本地脚本发布 | `install-winefonts.sh` |
-| Mission Center 系统监控器 | `mission-center-packages` | Ubuntu 26.04、Fedora 44/45、Arch Linux ARM | 手动 | 直接下载 `.deb` / `.rpm` / `.pkg.tar.zst` 或 `install-mission-center.sh` / `dstui` |
+| Mission Center 系统监控器 | `mission-center-packages` | Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | 直接下载 `.deb` / `.rpm` / `.pkg.tar.zst` 或 `install-mission-center.sh` / `dstui` |
 | systemd 257 旧内核兼容包 | `systemd257-packages` | Ubuntu 26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | 由 RootFS 构建期 `systemd257.sh` 消费 |
 | Droidspaces TUI 与受管脚本 | `Gold-bug-tui` | 通用（覆盖上述受支持发行版） | 手动 | `install-tui.sh` / `droidspaces-tui` |
 

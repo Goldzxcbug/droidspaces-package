@@ -867,7 +867,7 @@ component_supported() {
             ;;
         mission-center)
             case "$SYSTEM_ID:$SYSTEM_VERSION" in
-                arch:*|archarm:*|archlinux:*|ubuntu:26.04*|fedora:44*|fedora:45*) return 0 ;;
+                arch:*|archarm:*|archlinux:*|debian:13*|ubuntu:25.10*|ubuntu:26.04*|fedora:43*|fedora:44*|fedora:45*) return 0 ;;
                 *) return 1 ;;
             esac
             ;;
@@ -1276,9 +1276,21 @@ component_release_parts() {
                     prefix="mission-center-arch-"
                     suffix="-aarch64.pkg.tar.zst"
                     ;;
+                debian:13*)
+                    prefix="mission-center-debian13_"
+                    suffix="_arm64.deb"
+                    ;;
+                ubuntu:25.10*)
+                    prefix="mission-center-ubuntu2510_"
+                    suffix="_arm64.deb"
+                    ;;
                 ubuntu:26.04*)
                     prefix="mission-center-ubuntu2604_"
                     suffix="_arm64.deb"
+                    ;;
+                fedora:43*)
+                    prefix="mission-center-fedora43-"
+                    suffix=".aarch64.rpm"
                     ;;
                 fedora:44*)
                     prefix="mission-center-fedora44-"

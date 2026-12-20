@@ -11,7 +11,10 @@ on:
         default: all
         options:
           - all
+          - debian13
+          - ubuntu2510
           - ubuntu2604
+          - fedora43
           - fedora44
           - fedora45
           - arch
@@ -54,9 +57,9 @@ jobs:
 
           case "$BUILD_TARGET_INPUT" in
             all)
-              targets='["ubuntu2604","fedora44","fedora45","arch"]'
+              targets='["debian13","ubuntu2510","ubuntu2604","fedora43","fedora44","fedora45","arch"]'
               ;;
-            ubuntu2604|fedora44|fedora45|arch)
+            debian13|ubuntu2510|ubuntu2604|fedora43|fedora44|fedora45|arch)
               targets="[\"$BUILD_TARGET_INPUT\"]"
               ;;
             *)
@@ -145,7 +148,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$BUILD_TARGET" in
+            debian13) image=debian:trixie; asset_arch=arm64 ;;
+            ubuntu2510) image=ubuntu:25.10; asset_arch=arm64 ;;
             ubuntu2604) image=ubuntu:26.04; asset_arch=arm64 ;;
+            fedora43) image=fedora:43; asset_arch=aarch64 ;;
             fedora44) image=fedora:44; asset_arch=aarch64 ;;
             fedora45) image=fedora:45; asset_arch=aarch64 ;;
             arch) image=ogarcia/archlinux:latest; asset_arch=aarch64 ;;
@@ -235,7 +241,7 @@ jobs:
           release_tag=mission-center-packages
           release_dir="$GITHUB_WORKSPACE/release-assets"
           manifest="$release_dir/mission-center-manifest"
-          targets=(ubuntu2604 fedora44 fedora45 arch)
+          targets=(debian13 ubuntu2510 ubuntu2604 fedora43 fedora44 fedora45 arch)
           declare -A assets=()
           declare -A sources=()
           declare -A build_times=()
@@ -247,16 +253,16 @@ jobs:
 
           asset_prefix() {
             case "$1" in
-              ubuntu2604) printf '%s\n' "mission-center-${1}_" ;;
-              fedora44|fedora45|arch) printf '%s\n' "mission-center-${1}-" ;;
+              debian13|ubuntu2510|ubuntu2604) printf '%s\n' "mission-center-${1}_" ;;
+              fedora43|fedora44|fedora45|arch) printf '%s\n' "mission-center-${1}-" ;;
               *) return 1 ;;
             esac
           }
 
           asset_suffix() {
             case "$1" in
-              ubuntu2604) printf '%s\n' '_arm64.deb' ;;
-              fedora44|fedora45) printf '%s\n' '.aarch64.rpm' ;;
+              debian13|ubuntu2510|ubuntu2604) printf '%s\n' '_arm64.deb' ;;
+              fedora43|fedora44|fedora45) printf '%s\n' '.aarch64.rpm' ;;
               arch) printf '%s\n' '-aarch64.pkg.tar.zst' ;;
               *) return 1 ;;
             esac
@@ -264,7 +270,10 @@ jobs:
 
           target_label() {
             case "$1" in
+              debian13) printf '%s\n' 'Debian 13' ;;
+              ubuntu2510) printf '%s\n' 'Ubuntu 25.10' ;;
               ubuntu2604) printf '%s\n' 'Ubuntu 26.04' ;;
+              fedora43) printf '%s\n' 'Fedora 43' ;;
               fedora44) printf '%s\n' 'Fedora 44' ;;
               fedora45) printf '%s\n' 'Fedora 45' ;;
               arch) printf '%s\n' 'Arch Linux' ;;

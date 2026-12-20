@@ -37,7 +37,7 @@ droidspaces-tui --json
 | `[2] Anland` | 安装、更新或卸载当前桌面的 Anland 组件。 |
 | `[3] Hangover Wine` | 管理 Hangover Wine。 |
 | `[4] Wine 字体` | 管理 Wine 字体包。 |
-| `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Ubuntu 26.04、Fedora 44/45、Arch Linux ARM）。 |
+| `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM）。 |
 | `F` | 强制刷新组件状态。 |
 | `C` | 清理 Hangover Release 清单或下载缓存。 |
 | `U` | 检查更新，更新 TUI、受管安装脚本或全部。 |

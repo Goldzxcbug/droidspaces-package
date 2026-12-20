@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 在目标 ARM64 发行版容器内原生编译并打包 Mission Center。
-# 仅负责现代原生动态链接目标（ubuntu2604、fedora44、fedora45、arch）。
+# 支持现代原生动态链接目标（debian13、ubuntu2510、ubuntu2604、fedora43、fedora44、fedora45、arch）。
 
 : "${BUILD_TARGET:?缺少 BUILD_TARGET}"
 : "${MC_REPO:?缺少 MC_REPO}"
@@ -32,68 +32,81 @@ die() {
 
 install_build_deps() {
   case "$BUILD_TARGET" in
-    ubuntu2604)
+    ubuntu2510|ubuntu2604|debian13)
       # shellcheck disable=SC1091
       source /run/retry-apt-update.sh
-      configure_ubuntu_apt_https
+      if [[ "$BUILD_TARGET" == ubuntu* ]]; then
+        configure_ubuntu_apt_https
+      fi
       retry_apt_update
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        binutils \
-        blueprint-compiler \
-        build-essential \
-        ca-certificates \
-        cmake \
-        curl \
-        desktop-file-utils \
-        dpkg-dev \
-        fakeroot \
-        file \
-        gettext \
-        git \
-        libadwaita-1-dev \
-        libdbus-1-dev \
-        libdrm-dev \
-        libgbm-dev \
-        libudev-dev \
-        lld \
-        meson \
-        ninja-build \
-        patch \
-        pkg-config \
-        python3 \
-        python3-gi \
+      local -a deb_pkgs=(
+        binutils
+        build-essential
+        ca-certificates
+        cmake
+        curl
+        desktop-file-utils
+        dpkg-dev
+        fakeroot
+        file
+        gettext
+        gir1.2-adw-1
+        gir1.2-gtk-4.0
+        git
+        libadwaita-1-dev
+        libdbus-1-dev
+        libdrm-dev
+        libgbm-dev
+        libudev-dev
+        lld
+        meson
+        ninja-build
+        patch
+        pkg-config
+        python3
+        python3-gi
         xz-utils
+      )
+      if [[ "$BUILD_TARGET" == ubuntu2604 ]]; then
+        deb_pkgs+=(blueprint-compiler)
+      fi
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${deb_pkgs[@]}"
       ;;
-    fedora44|fedora45)
-      dnf install -y --setopt=install_weak_deps=False \
-        blueprint-compiler \
-        ca-certificates \
-        cmake \
-        curl \
-        desktop-file-utils \
-        file \
-        findutils \
-        gcc \
-        gcc-c++ \
-        gettext \
-        git \
-        libadwaita-devel \
-        dbus-devel \
-        libdrm-devel \
-        mesa-libgbm-devel \
-        systemd-devel \
-        lld \
-        make \
-        meson \
-        ninja-build \
-        patch \
-        pkgconfig \
-        python3 \
-        python3-gobject-base \
-        rpm-build \
-        rpmdevtools \
-        tar \
+    fedora43|fedora44|fedora45)
+      local -a rpm_pkgs=(
+        ca-certificates
+        cmake
+        curl
+        desktop-file-utils
+        file
+        findutils
+        gcc
+        gcc-c++
+        gettext
+        git
+        gobject-introspection
+        libadwaita-devel
+        dbus-devel
+        libdrm-devel
+        mesa-libgbm-devel
+        systemd-devel
+        lld
+        make
+        meson
+        ninja-build
+        patch
+        pkgconfig
+        python3
+        python3-gobject-base
+        rpm-build
+        rpmdevtools
+        tar
         xz
+      )
+      if [[ "$BUILD_TARGET" != fedora43 ]]; then
+        rpm_pkgs+=(blueprint-compiler)
+      fi
+      dnf install -y --setopt=install_weak_deps=False "${rpm_pkgs[@]}"
       ;;
     arch)
       pacman -Syu --noconfirm
@@ -156,6 +169,137 @@ checkout_source() {
   log "源码与子模块检出完成：$(git -C "$SRC_DIR" rev-parse --short HEAD)"
 }
 
+apply_distro_compat_patches() {
+  case "$BUILD_TARGET" in
+    ubuntu2510|fedora43)
+      log "应用 GNOME 49 / libadwaita 1.8 特性兼容补丁（不改上游源码仓库）"
+      python3 - "$SRC_DIR" <<'PY'
+import pathlib, sys
+
+src = pathlib.Path(sys.argv[1])
+for rel in ("Cargo.toml", "subprojects/graph-widget/Cargo.toml"):
+    p = src / rel
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    text = text.replace('"v1_9"', '"v1_8"')
+    text = text.replace('"gnome_50"', '"gnome_48"')
+    text = text.replace('"v4_22"', '"v4_20"')
+    p.write_text(text, encoding="utf-8")
+PY
+      ;;
+    debian13)
+      log "应用 Debian 13（GTK 4.18 / libadwaita 1.7）特性与快捷键对话框兼容补丁"
+      python3 - "$SRC_DIR" <<'PY'
+import pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1])
+for rel in ("Cargo.toml", "subprojects/graph-widget/Cargo.toml"):
+    p = src / rel
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8")
+    text = text.replace('"v1_9"', '"v1_7"')
+    text = text.replace('"v1_8"', '"v1_7"')
+    text = text.replace('"gnome_50"', '"gnome_48"')
+    text = text.replace('"v4_22"', '"v4_18"')
+    text = text.replace('"v4_20"', '"v4_18"')
+    p.write_text(text, encoding="utf-8")
+
+app_rs = src / "src/application.rs"
+app_text = app_rs.read_text(encoding="utf-8")
+if "adw::ShortcutsDialog" not in app_text:
+    raise SystemExit("src/application.rs missing adw::ShortcutsDialog")
+app_rs.write_text(
+    app_text.replace("adw::ShortcutsDialog", "adw::PreferencesDialog"),
+    encoding="utf-8",
+)
+
+blp = src / "resources/ui/keyboard_shortcuts.blp"
+blp_text = blp.read_text(encoding="utf-8")
+title_match = re.search(r'Adw\.ShortcutsDialog\s+keyboard_shortcuts\s*\{\s*title:\s*([^;]+);', blp_text)
+dialog_title = title_match.group(1).strip() if title_match else '_("Keyboard Shortcuts")'
+
+sections = []
+pos = 0
+while True:
+    m = re.search(r'Adw\.ShortcutsSection\s*\{', blp_text[pos:])
+    if not m:
+        break
+    start = pos + m.end()
+    depth = 1
+    i = start
+    while i < len(blp_text) and depth > 0:
+        if blp_text[i] == '{':
+            depth += 1
+        elif blp_text[i] == '}':
+            depth -= 1
+        i += 1
+    body = blp_text[start:i - 1]
+    pos = i
+
+    sec_title_m = re.search(r'title:\s*([^;]+);', body)
+    sec_title = sec_title_m.group(1).strip() if sec_title_m else '""'
+    items = []
+    for item_m in re.finditer(r'Adw\.ShortcutsItem\s*\{([^}]*)\}', body, re.S):
+        item_body = item_m.group(1)
+        props = {}
+        for key in ("title", "subtitle", "accelerator"):
+            pm = re.search(rf'\b{key}:\s*([^;]+);', item_body)
+            if pm:
+                props[key] = pm.group(1).strip()
+        if props:
+            items.append(props)
+    sections.append((sec_title, items))
+
+if not sections:
+    raise SystemExit("keyboard_shortcuts.blp missing Adw.ShortcutsSection blocks")
+
+out = [
+    "using Gtk 4.0;",
+    "using Adw 1;",
+    "",
+    "Adw.PreferencesDialog keyboard_shortcuts {",
+    f"  title: {dialog_title};",
+    "",
+    "  Adw.PreferencesPage {",
+]
+for sec_title, items in sections:
+    out.extend([
+        "    Adw.PreferencesGroup {",
+        f"      title: {sec_title};",
+        "",
+        "      Box {",
+        "        margin-top: 5;",
+        "        margin-bottom: 5;",
+        "        margin-start: 5;",
+        "        orientation: vertical;",
+        "        spacing: 7;",
+        "",
+    ])
+    for props in items:
+        out.append("        ShortcutsShortcut {")
+        for key in ("title", "subtitle", "accelerator"):
+            if key in props:
+                out.append(f"          {key}: {props[key]};")
+        out.append("        }")
+    out.extend([
+        "      }",
+        "    }",
+    ])
+out.extend([
+    "  }",
+    "}",
+    "",
+])
+blp.write_text("\n".join(out), encoding="utf-8")
+PY
+      ;;
+    *)
+      ;;
+  esac
+}
+
 build_and_stage() {
   rm -rf "$BUILD_DIR" "$STAGE_DIR"
   mkdir -p "$STAGE_DIR" "$CARGO_CACHE_DIR"
@@ -215,7 +359,7 @@ build_and_stage() {
 package_deb() {
   local short_sha deb_version deb_root shlib_work shlibs_depends installed_size deb_file
   short_sha="${MC_COMMIT:0:7}"
-  deb_version="${MC_BASE_VERSION}+droidspaces.${short_sha}-1~ubuntu2604"
+  deb_version="${MC_BASE_VERSION}+droidspaces.${short_sha}-1~${BUILD_TARGET}"
   deb_root="/tmp/mission-center-deb"
   shlib_work="/tmp/mission-center-shlibdeps"
 
@@ -424,6 +568,11 @@ EOF
   cp -a "$pkg_file" "$out_pkg"
 
   log "在容器内做 Pacman 实装冒烟测试"
+  if grep -Eq '^[[:space:]]*#?[[:space:]]*LocalFileSigLevel[[:space:]]*=' /etc/pacman.conf; then
+    sed -i -E 's/^[[:space:]]*#?[[:space:]]*LocalFileSigLevel[[:space:]]*=.*/LocalFileSigLevel = Optional/' /etc/pacman.conf
+  else
+    sed -i '/^\[options\][[:space:]]*$/a LocalFileSigLevel = Optional' /etc/pacman.conf
+  fi
   pacman -U --noconfirm "$out_pkg"
   /usr/bin/missioncenter-magpie --help >/dev/null
   test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
@@ -469,11 +618,12 @@ main() {
   install_build_deps
   install_rust_toolchain
   checkout_source
+  apply_distro_compat_patches
   build_and_stage
 
   case "$BUILD_TARGET" in
-    ubuntu2604) package_deb ;;
-    fedora44|fedora45) package_rpm ;;
+    ubuntu2510|ubuntu2604|debian13) package_deb ;;
+    fedora43|fedora44|fedora45) package_rpm ;;
     arch) package_arch ;;
   esac
 
