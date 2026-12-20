@@ -162,6 +162,11 @@ ds_operation_record_packages() {
     local -A names=()
     ds_operation_safe_path "$state_dir" || return 1
     mkdir -p -- "$state_dir" || return 1
+    if [[ "$state_dir" == /var/lib/droidspaces-tui/components && ! -L /var/lib/droidspaces-tui &&
+          ! -L "$state_dir" && "$(stat -c %u /var/lib/droidspaces-tui)" == "$EUID" &&
+          "$(stat -c %u "$state_dir")" == "$EUID" ]]; then
+        chmod 0755 /var/lib/droidspaces-tui "$state_dir" || return 1
+    fi
     if [[ "$component" == fonts ]]; then
         [[ -n "${FONT_TARGET:-}" && -d "$FONT_TARGET" && ! -L "$FONT_TARGET" ]] || return 1
         unexpected="$(find "$FONT_TARGET" -mindepth 1 ! -type f ! -type d -print -quit)" || return 1
@@ -277,7 +282,7 @@ ds_operation_recover_previous() {
 }
 
 ds_operation_begin() {
-    local component="$1" path old_umask
+    local component="$1" path parent_dir old_umask
     [[ "${DS_OP_ACTIVE:-false}" == false ]] || return 0
     [[ "$component" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
     command -v flock >/dev/null 2>&1 || {
@@ -286,12 +291,23 @@ ds_operation_begin() {
     }
     DS_OP_DIR="${DROIDSPACES_OPERATION_DIR:-/var/lib/droidspaces-tui/operations}"
     ds_operation_safe_path "$DS_OP_DIR" || return 1
+    while [[ "$DS_OP_DIR" != / && "$DS_OP_DIR" == */ ]]; do DS_OP_DIR="${DS_OP_DIR%/}"; done
     # Reject symlink components before creating privileged persistent files.
     path="$DS_OP_DIR"
     while [[ "$path" != / ]]; do
         [[ ! -L "$path" ]] || { printf 'Unsafe operation directory: %s\n' "$path" >&2; return 1; }
         path="${path%/*}"; [[ -n "$path" ]] || path=/
     done
+    # Keep the shared state parent directory traversable for unprivileged TUI reads
+    # (e.g. /var/lib/droidspaces-tui/components/*) while locking operations/ to 0700.
+    parent_dir="${DS_OP_DIR%/*}"
+    if [[ -n "$parent_dir" && "$parent_dir" != "$DS_OP_DIR" ]]; then
+        mkdir -p -- "$parent_dir" || return 1
+        if [[ "$parent_dir" == /var/lib/droidspaces-tui && ! -L "$parent_dir" &&
+              "$(stat -c %u "$parent_dir")" == "$EUID" ]]; then
+            chmod 0755 "$parent_dir" || return 1
+        fi
+    fi
     old_umask="$(umask)"; umask 077
     mkdir -p -- "$DS_OP_DIR/transactions" || { umask "$old_umask"; return 1; }
     umask "$old_umask"
