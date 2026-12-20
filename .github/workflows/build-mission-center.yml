@@ -1,0 +1,443 @@
+name: 构建 Mission Center 软件包
+run-name: Mission Center 软件包 (${{ inputs.build_target || 'all' }}) #${{ github.run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: 构建全部原生目标，或只替换滚动发布中的一个目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ubuntu2604
+          - fedora44
+          - fedora45
+          - arch
+      mission_center_repo:
+        description: Mission Center Git 仓库地址
+        required: true
+        type: string
+        default: https://github.com/Goldzxcbug/mission-center.git
+      mission_center_ref:
+        description: 要构建的分支、标签或提交
+        required: true
+        type: string
+        default: main
+      publish_cnb:
+        description: 同步发布到 CNB 国内镜像
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 解析 Mission Center 源码版本
+    runs-on: ubuntu-26.04
+    outputs:
+      mc_commit: ${{ steps.resolve.outputs.mc_commit }}
+      mc_base_version: ${{ steps.resolve.outputs.mc_base_version }}
+      mc_version: ${{ steps.resolve.outputs.mc_version }}
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - name: 生成构建矩阵
+        id: targets
+        env:
+          BUILD_TARGET_INPUT: ${{ inputs.build_target || 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$BUILD_TARGET_INPUT" in
+            all)
+              targets='["ubuntu2604","fedora44","fedora45","arch"]'
+              ;;
+            ubuntu2604|fedora44|fedora45|arch)
+              targets="[\"$BUILD_TARGET_INPUT\"]"
+              ;;
+            *)
+              echo "不支持的构建目标：$BUILD_TARGET_INPUT" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "构建目标：$targets"
+
+      - name: 要求从 main 分支触发
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_NAME" != main ]; then
+            echo "此工作流必须从 main 分支触发。" >&2
+            exit 1
+          fi
+
+      - name: 解析源码提交与版本号
+        id: resolve
+        env:
+          MC_REPO: ${{ inputs.mission_center_repo || 'https://github.com/Goldzxcbug/mission-center.git' }}
+          MC_REF: ${{ inputs.mission_center_ref || 'main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source_dir="$(mktemp -d)/mission-center"
+          trap 'rm -rf "${source_dir%/mission-center}"' EXIT
+          git init --quiet "$source_dir"
+          git -C "$source_dir" remote add origin "$MC_REPO"
+          git -C "$source_dir" fetch --quiet --depth=1 origin "$MC_REF"
+          git -C "$source_dir" checkout --quiet --detach FETCH_HEAD
+
+          mc_commit="$(git -C "$source_dir" rev-parse HEAD)"
+          base_version="$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)',$/\1/p" "$source_dir/meson.build" | head -n 1)"
+          if [ -z "$base_version" ]; then
+            echo "无法从 meson.build 解析基础版本号。" >&2
+            exit 1
+          fi
+
+          short_sha="${mc_commit:0:7}"
+          mc_version="${base_version}-droidspaces.${short_sha}"
+
+          case "$mc_version" in
+            *[!A-Za-z0-9.+~_-]*)
+              echo "解析出的版本包含不支持用于文件名的字符：$mc_version" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "mc_commit=$mc_commit"
+            echo "mc_base_version=$base_version"
+            echo "mc_version=$mc_version"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "已将 $MC_REPO @ $MC_REF 解析为 $mc_commit（$mc_version）"
+
+  build:
+    name: 构建 ${{ matrix.target }} ARM64 软件包
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      MC_REPO: ${{ inputs.mission_center_repo || 'https://github.com/Goldzxcbug/mission-center.git' }}
+      MC_COMMIT: ${{ needs.prepare.outputs.mc_commit }}
+      MC_BASE_VERSION: ${{ needs.prepare.outputs.mc_base_version }}
+      MC_VERSION: ${{ needs.prepare.outputs.mc_version }}
+    steps:
+      - name: 检出构建脚本
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: 解析目标容器镜像
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$BUILD_TARGET" in
+            ubuntu2604) image=ubuntu:26.04; asset_arch=arm64 ;;
+            fedora44) image=fedora:44; asset_arch=aarch64 ;;
+            fedora45) image=fedora:45; asset_arch=aarch64 ;;
+            arch) image=ogarcia/archlinux:latest; asset_arch=aarch64 ;;
+            *) echo "不支持的目标：$BUILD_TARGET" >&2; exit 1 ;;
+          esac
+          {
+            echo "image=$image"
+            echo "asset_arch=$asset_arch"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 Cargo 依赖缓存
+        uses: actions/cache@v6
+        with:
+          path: .cargo-cache
+          key: mission-center-cargo-${{ matrix.target }}-${{ needs.prepare.outputs.mc_commit }}
+          restore-keys: |
+            mission-center-cargo-${{ matrix.target }}-
+            mission-center-cargo-
+
+      - name: 在目标 ARM64 发行版容器内编译并打包
+        env:
+          DISTRO_IMAGE: ${{ steps.target.outputs.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          output_dir="$GITHUB_WORKSPACE/.mission-center-build/$BUILD_TARGET"
+          cargo_cache="$GITHUB_WORKSPACE/.cargo-cache"
+          rm -rf "$output_dir"
+          mkdir -p "$output_dir" "$cargo_cache"
+
+          docker run --rm --platform linux/arm64 \
+            -e BUILD_TARGET \
+            -e MC_REPO \
+            -e MC_COMMIT \
+            -e MC_BASE_VERSION \
+            -e MC_VERSION \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -v "$output_dir:/build" \
+            -v "$cargo_cache:/cargo-cache" \
+            --mount "type=bind,source=$PWD/scripts/build-mission-center.sh,target=/run/build-mission-center.sh,readonly" \
+            --mount "type=bind,source=$PWD/scripts/retry-apt-update.sh,target=/run/retry-apt-update.sh,readonly" \
+            --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/run/anland-ci-ca-certificates.crt,readonly" \
+            "$DISTRO_IMAGE" bash /run/build-mission-center.sh
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v6
+        with:
+          name: mission-center-package-${{ matrix.target }}
+          path: |
+            .mission-center-build/${{ matrix.target }}/mission-center-${{ matrix.target }}-*.tar.gz
+            .mission-center-build/${{ matrix.target }}/packages/mission-center*.deb
+            .mission-center-build/${{ matrix.target }}/packages/mission-center*.rpm
+            .mission-center-build/${{ matrix.target }}/packages/mission-center*.pkg.tar.*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: 发布 Mission Center 滚动软件包
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: 检出发布脚本
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: 下载新构建的软件包资产
+        uses: actions/download-artifact@v7
+        with:
+          pattern: mission-center-package-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: 更新滚动 Release 与清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MC_REPO: ${{ inputs.mission_center_repo || 'https://github.com/Goldzxcbug/mission-center.git' }}
+          MC_REF: ${{ inputs.mission_center_ref || 'main' }}
+          MC_COMMIT: ${{ needs.prepare.outputs.mc_commit }}
+          MC_VERSION: ${{ needs.prepare.outputs.mc_version }}
+          BUILD_TARGET_INPUT: ${{ inputs.build_target || 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          release_tag=mission-center-packages
+          release_dir="$GITHUB_WORKSPACE/release-assets"
+          manifest="$release_dir/mission-center-manifest"
+          targets=(ubuntu2604 fedora44 fedora45 arch)
+          declare -A assets=()
+          declare -A sources=()
+          declare -A build_times=()
+          declare -A sha256s=()
+          updated_targets=()
+          reused_targets=()
+          unavailable_targets=()
+          mkdir -p "$release_dir"
+
+          asset_suffix() {
+            case "$1" in
+              ubuntu2604) printf '%s\n' '-arm64.tar.gz' ;;
+              fedora44|fedora45|arch) printf '%s\n' '-aarch64.tar.gz' ;;
+              *) return 1 ;;
+            esac
+          }
+
+          target_label() {
+            case "$1" in
+              ubuntu2604) printf '%s\n' 'Ubuntu 26.04' ;;
+              fedora44) printf '%s\n' 'Fedora 44' ;;
+              fedora45) printf '%s\n' 'Fedora 45' ;;
+              arch) printf '%s\n' 'Arch Linux' ;;
+              *) return 1 ;;
+            esac
+          }
+
+          local_asset() {
+            local target="$1" suffix path
+            local -a matches=()
+            suffix="$(asset_suffix "$target")"
+            while IFS= read -r path; do
+              matches+=("${path##*/}")
+            done < <(find "$release_dir" -maxdepth 1 -type f \
+              -name "mission-center-${target}-*${suffix}" -print | sort)
+            if [ "${#matches[@]}" -gt 1 ]; then
+              echo "本地有多个资产匹配目标 $target。" >&2
+              return 2
+            fi
+            [ "${#matches[@]}" -eq 1 ] || return 1
+            printf '%s\n' "${matches[0]}"
+          }
+
+          archive_build_time() {
+            local archive="$1" target="$2" metadata
+            metadata="$(tar -xOzf "$archive" \
+              "mission-center-packages/$target/.mission-center-build-info" 2>/dev/null)" || return 1
+            printf '%s\n' "$metadata" | sed -n 's/^build_time=//p' | sed -n '1p'
+          }
+
+          release_exists=false
+          release_rows=''
+          previous_release_time=''
+          previous_manifest=''
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+            release_rows="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
+              --jq '.assets[] | [.name, .id] | @tsv')"
+            previous_release_time="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
+              --jq '.published_at // empty')"
+            previous_manifest="$(gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern mission-center-manifest --output - 2>/dev/null || true)"
+          fi
+
+          release_asset() {
+            local target="$1" suffix name id
+            local -a matches=()
+            suffix="$(asset_suffix "$target")"
+            while IFS=$'\t' read -r name id; do
+              case "$name" in
+                "mission-center-${target}-"*"${suffix}") matches+=("$name") ;;
+              esac
+            done <<< "$release_rows"
+            if [ "${#matches[@]}" -gt 1 ]; then
+              echo "滚动发布中有多个资产匹配目标 $target。" >&2
+              return 2
+            fi
+            [ "${#matches[@]}" -eq 1 ] || return 1
+            printf '%s\n' "${matches[0]}"
+          }
+
+          for target in "${targets[@]}"; do
+            if asset="$(local_asset "$target")"; then
+              assets["$target"]="$asset"
+              sources["$target"]='new'
+              build_times["$target"]="$(archive_build_time "$release_dir/$asset" "$target")"
+              sha256s["$target"]="$(sha256sum "$release_dir/$asset" | awk '{print $1}')"
+              updated_targets+=("$target")
+            else
+              status=$?
+              [ "$status" -eq 1 ] || exit "$status"
+              if [ "$release_exists" = true ] && asset="$(release_asset "$target")"; then
+                assets["$target"]="$asset"
+                sources["$target"]='reused'
+                build_times["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_build_time=//p" | head -n 1)"
+                build_times["$target"]="${build_times[$target]:-${previous_release_time:-unknown}}"
+                sha256s["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_sha256=//p" | head -n 1)"
+                reused_targets+=("$target")
+              else
+                status=$?
+                [ "$status" -eq 1 ] || exit "$status"
+                unavailable_targets+=("$target")
+              fi
+            fi
+          done
+
+          if [ "$BUILD_TARGET_INPUT" != all ] && [ "${sources[$BUILD_TARGET_INPUT]:-}" != new ]; then
+            echo "所选目标 $BUILD_TARGET_INPUT 没有生成新资产，本次不更新滚动发布。" >&2
+            exit 1
+          fi
+          if [ "${#updated_targets[@]}" -eq 0 ]; then
+            echo "本次没有任何目标构建成功，跳过发布。" >&2
+            exit 1
+          fi
+
+          {
+            echo 'format=1'
+            echo "release_tag=$release_tag"
+            echo "revision=run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "mission_center_repo=$MC_REPO"
+            echo "mission_center_ref=$MC_REF"
+            echo "mission_center_commit=$MC_COMMIT"
+            echo "mission_center_version=$MC_VERSION"
+            for target in "${targets[@]}"; do
+              [ -n "${assets[$target]:-}" ] || continue
+              echo "$target=${assets[$target]}"
+              [ -n "${sha256s[$target]:-}" ] && echo "${target}_sha256=${sha256s[$target]}"
+              echo "${target}_build_time=${build_times[$target]}"
+              echo "${target}_source=${sources[$target]}"
+            done
+          } > "$manifest"
+
+          join_labels() {
+            local target result=''
+            for target in "$@"; do
+              [ -n "$result" ] && result+=', '
+              result+="$(target_label "$target")"
+            done
+            printf '%s' "${result:-无}"
+          }
+
+          release_notes="$(cat <<EOF
+          自动构建的 ARM64 Mission Center 原生软件包（Droidspaces 容器与移动端 SoC 硬件适配版）。
+
+          - Mission Center 版本：\`$MC_VERSION\`
+          - Mission Center 提交：\`$MC_COMMIT\`
+          - 本次新构建：$(join_labels "${updated_targets[@]}")
+          - 沿用上一版发布：$(join_labels "${reused_targets[@]}")
+          - 当前尚未提供：$(join_labels "${unavailable_targets[@]}")
+
+          每个压缩包包含单个发行版的原生软件包（\`.deb\` / \`.rpm\` / \`.pkg.tar.zst\`）与 \`SHA256SUMS\`，安装后自动注册桌面菜单项与 GSettings schema，双击即可启动并由系统包管理器托管。
+          EOF
+          )"
+
+          delete_stale_target_assets() {
+            local target="$1" keep="$2" suffix name id
+            suffix="$(asset_suffix "$target")"
+            release_rows="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
+              --jq '.assets[] | [.name, .id] | @tsv')"
+            while IFS=$'\t' read -r name id; do
+              case "$name" in
+                "mission-center-${target}-"*"${suffix}")
+                  if [ "$name" != "$keep" ]; then
+                    gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+                  fi
+                  ;;
+              esac
+            done <<< "$release_rows"
+          }
+
+          uploads=()
+          for target in "${updated_targets[@]}"; do
+            uploads+=("$release_dir/${assets[$target]}")
+          done
+
+          if [ "$release_exists" = true ]; then
+            gh release upload "$release_tag" "${uploads[@]}" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$release_tag" "$manifest" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            for target in "${updated_targets[@]}"; do
+              delete_stale_target_assets "$target" "${assets[$target]}"
+            done
+            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --title 'Mission Center ARM64 原生软件包' \
+              --notes "$release_notes" --draft=false --latest=false
+          else
+            gh release create "$release_tag" "${uploads[@]}" "$manifest" \
+              --repo "$GITHUB_REPOSITORY" --draft --latest=false \
+              --title 'Mission Center ARM64 原生软件包' \
+              --notes "$release_notes"
+            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --draft=false --latest=false
+          fi
+
+          echo "已更新 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$release_tag"
+
+      - name: 同步到 CNB 国内镜像
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+        run: bash scripts/publish-cnb-release.sh mission-center-packages
