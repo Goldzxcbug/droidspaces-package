@@ -303,7 +303,7 @@ POSTRM
 
   log "校验 .deb 元数据与文件清单"
   dpkg-deb --info "$deb_file"
-  dpkg-deb --contents "$deb_file" | head -n 40
+  dpkg-deb --contents "$deb_file" | sed -n '1,40p'
 
   log "在容器内做 APT 实装冒烟测试"
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$deb_file"
@@ -370,7 +370,7 @@ gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
 EOF
 
   rpmbuild --define "_topdir $rpm_top" -bb "$spec_file"
-  rpm_file="$(find "$rpm_top/RPMS/aarch64" -maxdepth 1 -type f -name 'mission-center-*.rpm' | head -n 1)"
+  rpm_file="$(find "$rpm_top/RPMS/aarch64" -maxdepth 1 -type f -name 'mission-center-*.rpm' | sed -n '1p')"
   [[ -f "$rpm_file" ]] || die "未生成 RPM 软件包"
   cp -a "$rpm_file" "$PKG_DIR/"
 
@@ -413,7 +413,7 @@ EOF
   chown -R builder:builder "$pkg_work"
   su -s /bin/bash builder -c "cd '$pkg_work' && makepkg -f --noconfirm"
 
-  pkg_file="$(find "$pkg_work" -maxdepth 1 -type f -name 'mission-center-*.pkg.tar.*' | head -n 1)"
+  pkg_file="$(find "$pkg_work" -maxdepth 1 -type f -name 'mission-center-*.pkg.tar.*' | sed -n '1p')"
   [[ -f "$pkg_file" ]] || die "未生成 Arch 软件包"
   cp -a "$pkg_file" "$PKG_DIR/"
 
