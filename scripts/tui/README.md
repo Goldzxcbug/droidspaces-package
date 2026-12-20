@@ -37,6 +37,7 @@ droidspaces-tui --json
 | `[2] Anland` | 安装、更新或卸载当前桌面的 Anland 组件。 |
 | `[3] Hangover Wine` | 管理 Hangover Wine。 |
 | `[4] Wine 字体` | 管理 Wine 字体包。 |
+| `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Ubuntu 26.04、Fedora 44/45、Arch Linux ARM）。 |
 | `F` | 强制刷新组件状态。 |
 | `C` | 清理 Hangover Release 清单或下载缓存。 |
 | `U` | 检查更新，更新 TUI、受管安装脚本或全部。 |
@@ -122,7 +123,7 @@ droidspaces-video.sh --interval 2 --no-color
 | `lib/anland-common.sh` | 七个 Anland 安装器共用的下载、校验、平台和包锁函数（自动加载 `lib/operation-common.sh`）。 |
 | `lib/anland-archive-common.sh` | 六个归档安装器共用的函数。 |
 | `lib/anland-compositor-common.sh` | Niri、Hyprland、Mango、Denial 共用的函数。 |
-| `install-mesa.sh`、`install-hangover-wine.sh`、`install-winefonts.sh` | Mesa、Wine 和字体维护。 |
+| `install-mesa.sh`、`install-hangover-wine.sh`、`install-winefonts.sh`、`install-mission-center.sh` | Mesa、Wine、字体与 Mission Center 维护。 |
 
 在仓库根目录运行：
 

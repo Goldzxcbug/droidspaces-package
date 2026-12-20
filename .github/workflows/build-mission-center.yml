@@ -196,10 +196,10 @@ jobs:
         with:
           name: mission-center-package-${{ matrix.target }}
           path: |
-            .mission-center-build/${{ matrix.target }}/mission-center-${{ matrix.target }}-*.tar.gz
-            .mission-center-build/${{ matrix.target }}/packages/mission-center*.deb
-            .mission-center-build/${{ matrix.target }}/packages/mission-center*.rpm
-            .mission-center-build/${{ matrix.target }}/packages/mission-center*.pkg.tar.*
+            .mission-center-build/${{ matrix.target }}/mission-center-${{ matrix.target }}_*.deb
+            .mission-center-build/${{ matrix.target }}/mission-center-${{ matrix.target }}-*.rpm
+            .mission-center-build/${{ matrix.target }}/mission-center-${{ matrix.target }}-*.pkg.tar.zst
+            .mission-center-build/${{ matrix.target }}/mission-center-build-info-${{ matrix.target }}.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -245,10 +245,19 @@ jobs:
           unavailable_targets=()
           mkdir -p "$release_dir"
 
+          asset_prefix() {
+            case "$1" in
+              ubuntu2604) printf '%s\n' "mission-center-${1}_" ;;
+              fedora44|fedora45|arch) printf '%s\n' "mission-center-${1}-" ;;
+              *) return 1 ;;
+            esac
+          }
+
           asset_suffix() {
             case "$1" in
-              ubuntu2604) printf '%s\n' '-arm64.tar.gz' ;;
-              fedora44|fedora45|arch) printf '%s\n' '-aarch64.tar.gz' ;;
+              ubuntu2604) printf '%s\n' '_arm64.deb' ;;
+              fedora44|fedora45) printf '%s\n' '.aarch64.rpm' ;;
+              arch) printf '%s\n' '-aarch64.pkg.tar.zst' ;;
               *) return 1 ;;
             esac
           }
@@ -264,13 +273,14 @@ jobs:
           }
 
           local_asset() {
-            local target="$1" suffix path
+            local target="$1" prefix suffix path
             local -a matches=()
+            prefix="$(asset_prefix "$target")"
             suffix="$(asset_suffix "$target")"
             while IFS= read -r path; do
               matches+=("${path##*/}")
             done < <(find "$release_dir" -maxdepth 1 -type f \
-              -name "mission-center-${target}-*${suffix}" -print | sort)
+              -name "${prefix}*${suffix}" -print | sort)
             if [ "${#matches[@]}" -gt 1 ]; then
               echo "本地有多个资产匹配目标 $target。" >&2
               return 2
@@ -279,11 +289,10 @@ jobs:
             printf '%s\n' "${matches[0]}"
           }
 
-          archive_build_time() {
-            local archive="$1" target="$2" metadata
-            metadata="$(tar -xOzf "$archive" \
-              "mission-center-packages/$target/.mission-center-build-info" 2>/dev/null)" || return 1
-            printf '%s\n' "$metadata" | sed -n 's/^build_time=//p' | sed -n '1p'
+          target_build_time() {
+            local target="$1" info_file="$release_dir/mission-center-build-info-${target}.txt"
+            [ -f "$info_file" ] || { date -u +%Y-%m-%dT%H:%M:%SZ; return 0; }
+            sed -n 's/^build_time=//p' "$info_file" | sed -n '1p'
           }
 
           release_exists=false
@@ -301,12 +310,13 @@ jobs:
           fi
 
           release_asset() {
-            local target="$1" suffix name id
+            local target="$1" prefix suffix name id
             local -a matches=()
+            prefix="$(asset_prefix "$target")"
             suffix="$(asset_suffix "$target")"
             while IFS=$'\t' read -r name id; do
               case "$name" in
-                "mission-center-${target}-"*"${suffix}") matches+=("$name") ;;
+                "${prefix}"*"${suffix}") matches+=("$name") ;;
               esac
             done <<< "$release_rows"
             if [ "${#matches[@]}" -gt 1 ]; then
@@ -321,7 +331,7 @@ jobs:
             if asset="$(local_asset "$target")"; then
               assets["$target"]="$asset"
               sources["$target"]='new'
-              build_times["$target"]="$(archive_build_time "$release_dir/$asset" "$target")"
+              build_times["$target"]="$(target_build_time "$target")"
               sha256s["$target"]="$(sha256sum "$release_dir/$asset" | awk '{print $1}')"
               updated_targets+=("$target")
             else
@@ -330,9 +340,9 @@ jobs:
               if [ "$release_exists" = true ] && asset="$(release_asset "$target")"; then
                 assets["$target"]="$asset"
                 sources["$target"]='reused'
-                build_times["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_build_time=//p" | head -n 1)"
+                build_times["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_build_time=//p" | sed -n '1p')"
                 build_times["$target"]="${build_times[$target]:-${previous_release_time:-unknown}}"
-                sha256s["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_sha256=//p" | head -n 1)"
+                sha256s["$target"]="$(printf '%s\n' "$previous_manifest" | sed -n "s/^${target}_sha256=//p" | sed -n '1p')"
                 reused_targets+=("$target")
               else
                 status=$?
@@ -351,6 +361,11 @@ jobs:
             exit 1
           fi
 
+          standalone_installer="$release_dir/install-mission-center.sh"
+          bash scripts/render-standalone-installer.sh \
+            scripts/tui/install-mission-center.sh "$standalone_installer"
+          installer_sha256="$(sha256sum "$standalone_installer" | awk '{print $1}')"
+
           {
             echo 'format=1'
             echo "release_tag=$release_tag"
@@ -359,6 +374,8 @@ jobs:
             echo "mission_center_ref=$MC_REF"
             echo "mission_center_commit=$MC_COMMIT"
             echo "mission_center_version=$MC_VERSION"
+            echo "installer=install-mission-center.sh"
+            echo "installer_sha256=$installer_sha256"
             for target in "${targets[@]}"; do
               [ -n "${assets[$target]:-}" ] || continue
               echo "$target=${assets[$target]}"
@@ -386,18 +403,19 @@ jobs:
           - 沿用上一版发布：$(join_labels "${reused_targets[@]}")
           - 当前尚未提供：$(join_labels "${unavailable_targets[@]}")
 
-          每个压缩包包含单个发行版的原生软件包（\`.deb\` / \`.rpm\` / \`.pkg.tar.zst\`）与 \`SHA256SUMS\`，安装后自动注册桌面菜单项与 GSettings schema，双击即可启动并由系统包管理器托管。
+          本 Release 直接提供可安装的原生软件包（\`.deb\` / \`.rpm\` / \`.pkg.tar.zst\`），可通过 \`apt\` / \`dnf\` / \`pacman\` 直接安装，或使用 \`dstui\` / \`install-mission-center.sh\` 自动校验安装。安装后自动注册桌面菜单项与 GSettings schema，双击即可启动并由系统包管理器托管。
           EOF
           )"
 
           delete_stale_target_assets() {
-            local target="$1" keep="$2" suffix name id
+            local target="$1" keep="$2" prefix suffix name id
+            prefix="$(asset_prefix "$target")"
             suffix="$(asset_suffix "$target")"
             release_rows="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
               --jq '.assets[] | [.name, .id] | @tsv')"
             while IFS=$'\t' read -r name id; do
               case "$name" in
-                "mission-center-${target}-"*"${suffix}")
+                "${prefix}"*"${suffix}"|"mission-center-${target}-"*.tar.gz)
                   if [ "$name" != "$keep" ]; then
                     gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
                   fi
@@ -406,7 +424,7 @@ jobs:
             done <<< "$release_rows"
           }
 
-          uploads=()
+          uploads=("$standalone_installer")
           for target in "${updated_targets[@]}"; do
             uploads+=("$release_dir/${assets[$target]}")
           done

@@ -79,7 +79,7 @@ UI_CHAR_WIDTH=1
 UI_TEXT_WIDTH=0
 UI_ERASE=""
 
-readonly -a COMPONENT_NAMES=(mesa hangover fonts kde gnome niri hyprland mango denial anland-next)
+readonly -a COMPONENT_NAMES=(mesa hangover fonts mission-center kde gnome niri hyprland mango denial anland-next)
 readonly -a SPINNER_FRAMES=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
 declare -A COMPONENT_CURRENT_VERSIONS=()
 declare -A COMPONENT_UPSTREAM_VERSIONS=()
@@ -785,6 +785,7 @@ installer_names() {
         mesa) printf '%s\n%s\n' "install-mesa.sh" "install-mesa" ;;
         hangover) printf '%s\n%s\n' "install-hangover-wine.sh" "install-hangover-wine" ;;
         fonts) printf '%s\n%s\n' "install-winefonts.sh" "install-winefonts" ;;
+        mission-center) printf '%s\n%s\n' "install-mission-center.sh" "install-mission-center" ;;
         kde) printf '%s\n%s\n' "install-anland-kde.sh" "install-anland-kde" ;;
         gnome) printf '%s\n%s\n' "install-anland-gnome.sh" "install-anland-gnome" ;;
         niri) printf '%s\n%s\n' "install-anland-niri.sh" "install-anland-niri" ;;
@@ -864,6 +865,12 @@ component_supported() {
                 *) return 1 ;;
             esac
             ;;
+        mission-center)
+            case "$SYSTEM_ID:$SYSTEM_VERSION" in
+                arch:*|archarm:*|archlinux:*|ubuntu:26.04*|fedora:44*|fedora:45*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
         *) return 1 ;;
     esac
 }
@@ -936,6 +943,9 @@ detected_component_package_version() {
             ;;
         hangover)
             version="$(installed_package_version hangover-wine)" || true
+            ;;
+        mission-center)
+            version="$(installed_package_version mission-center)" || true
             ;;
         fonts)
             [[ -d "$FONTS_DIR" && ! -L "$FONTS_DIR" ]] && version="$(msg '未知版本' 'unknown')"
@@ -1091,7 +1101,7 @@ managed_component_installed() {
                 *) return 1 ;;
             esac
             ;;
-        hangover|fonts|niri|mango|denial|anland-next)
+        hangover|fonts|mission-center|niri|mango|denial|anland-next)
             # These components use dedicated package names (or a managed font directory).
             return 0
             ;;
@@ -1139,7 +1149,7 @@ component_version_equivalent() {
         hangover) [[ "$current" == "$upstream"~* || "$current" == "$upstream"-[0-9]* ]] ;;
         fonts|niri|hyprland|mango|denial)
             [[ "$current" == "$upstream" || "$current" == "$upstream"-* || "$current" == "$upstream"+* ]] ;;
-        mesa|kde|gnome|anland-next) [[ "$current" == "$upstream" || "$current" == "$upstream"-* ]] ;;
+        mesa|kde|gnome|anland-next|mission-center) [[ "$current" == "$upstream" || "$current" == "$upstream"-* ]] ;;
         *) return 1 ;;
     esac
 }
@@ -1259,6 +1269,28 @@ component_release_parts() {
                 *) return 1 ;;
             esac
             ;;
+        mission-center)
+            tag="mission-center-packages"
+            case "$SYSTEM_ID:$SYSTEM_VERSION" in
+                arch:*|archarm:*|archlinux:*)
+                    prefix="mission-center-arch-"
+                    suffix="-aarch64.pkg.tar.zst"
+                    ;;
+                ubuntu:26.04*)
+                    prefix="mission-center-ubuntu2604_"
+                    suffix="_arm64.deb"
+                    ;;
+                fedora:44*)
+                    prefix="mission-center-fedora44-"
+                    suffix=".aarch64.rpm"
+                    ;;
+                fedora:45*)
+                    prefix="mission-center-fedora45-"
+                    suffix=".aarch64.rpm"
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
         anland-next)
             tag="anland-session-packages"
             case "$SYSTEM_ID:$SYSTEM_VERSION" in
@@ -1303,6 +1335,7 @@ component_release_manifest_name() {
         gnome) printf '%s' 'anland-gnome-manifest' ;;
         niri|hyprland|mango|denial) printf 'anland-%s-manifest' "$1" ;;
         anland-next) printf '%s' 'anland-session-manifest' ;;
+        mission-center) printf '%s' 'mission-center-manifest' ;;
         *) return 1 ;;
     esac
 }
@@ -1512,7 +1545,7 @@ component_versions_pending() {
 
 component_visible() {
     case "$1" in
-        mesa|hangover|fonts) return 0 ;;
+        mesa|hangover|fonts|mission-center) return 0 ;;
         kde|gnome|niri|hyprland|mango|denial|anland-next)
             [[ "$DESKTOP_COMPONENT_MODE" == choose || "$DESKTOP_COMPONENT" == "$1" ]] ;;
         *) return 1 ;;
@@ -2139,6 +2172,9 @@ draw_main_menu_content() {
     ui_group "$(msg 'Windows 应用' 'Windows apps')"
     print_component_status 3 'Hangover Wine' hangover
     print_component_status 4 "$(msg 'Wine 字体' 'Wine fonts')" fonts
+    ui_blank
+    ui_group "$(msg '系统应用' 'System apps')"
+    print_component_status 5 'Mission Center' mission-center
     ui_blank
     ui_group "$(msg '工具' 'Tools')"
     ui_action_pair S "$(msg '软件源设置' 'Source settings')" C "$(msg '清理下载缓存' 'Clean download cache')"
@@ -2888,6 +2924,9 @@ show_about() {
         'Anland KDE、GNOME、Niri、Hyprland、Mango、Denial 和 Next session 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM，均要求 ARM64 架构。' \
         'Anland KDE, GNOME, Niri, Hyprland, Mango, Denial, and Next session support Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM on ARM64.')"
     printf '\n%s\n' "$(msg \
+        'Mission Center（容器与移动端 SoC 硬件适配版）支持 Ubuntu 26.04、Fedora 44/45 与 Arch Linux ARM（ARM64）。' \
+        'Mission Center (container & mobile SoC edition) supports Ubuntu 26.04, Fedora 44/45, and Arch Linux ARM on ARM64.')"
+    printf '\n%s\n' "$(msg \
         '桌面更新项根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 字段选择。' \
         'The desktop update entry is selected by the DESKTOP field in /etc/droidspaces-desktop.conf.')"
     printf '\n%s\n' "$(msg "构建来源记录：$source_record" "Build source record: $source_record")"
@@ -2917,7 +2956,7 @@ main_menu() {
         choice="$MENU_CHOICE"
         [[ -n "$choice" ]] || continue
         case "${choice,,}" in
-            0|1|2|3|4|q|s|c|r|u|a|f) restore_dynamic_menu_echo ;;
+            0|1|2|3|4|5|q|s|c|r|u|a|f) restore_dynamic_menu_echo ;;
             *) continue ;;
         esac
         case "${choice,,}" in
@@ -2931,6 +2970,7 @@ main_menu() {
                 ;;
             3) component_menu "hangover" "Hangover Wine" ;;
             4) component_menu "fonts" "$(msg 'Wine 字体' 'Wine fonts')" ;;
+            5) component_menu "mission-center" "Mission Center" ;;
             s) source_settings_menu ;;
             c) manage_cache ;;
             r) reclaim_sparse_storage ;;

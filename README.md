@@ -11,6 +11,7 @@
 | Mesa + 视频编解码（VA-API） | `mesa-for-android-container` | Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | `install-mesa.sh` |
 | Hangover Wine | `hangover-wine-packages` | Ubuntu 24.04/25.10/26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每周日 10:00（UTC+8）/ 手动 | `install-hangover-wine.sh` |
 | Wine 开源替代字体 | `winefonts` | 通用（与发行版无关） | 本地脚本发布 | `install-winefonts.sh` |
+| Mission Center 系统监控器 | `mission-center-packages` | Ubuntu 26.04、Fedora 44/45、Arch Linux ARM | 手动 | 直接下载 `.deb` / `.rpm` / `.pkg.tar.zst` 或 `install-mission-center.sh` / `dstui` |
 | systemd 257 旧内核兼容包 | `systemd257-packages` | Ubuntu 26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | 由 RootFS 构建期 `systemd257.sh` 消费 |
 | Droidspaces TUI 与受管脚本 | `Gold-bug-tui` | 通用（覆盖上述受支持发行版） | 手动 | `install-tui.sh` / `droidspaces-tui` |
 
@@ -23,6 +24,7 @@
 | **构建 Anland 软件包**（`build-anland-packages.yml` + `build-anland-compositor.yml`） | 七条独立流水线并行构建与发布。每次先将 ref 解析为单个提交；`all` 中失败的平台沿用固定 Release 的旧包，指定单平台失败时不更新该 Release，没有新包时跳过发布。桌面包包含配套 patched Xwayland，依赖由目标系统的 apt、dnf 或 pacman 管理。 | KDE、GNOME、Niri、Hyprland、Mango、Denial：`https://github.com/SuperTurtleDev/anland.git` 的 `legacy` 分支；Next session：`https://github.com/SuperTurtleDev/anland.git` 的 `main` 分支。 |
 | **分发 Mesa for Android Container**（`distribute-mesa.yml`） | 按版本号去重分发上游 Mesa 资产（保留所选版本及此前最多两个不同版本号），可选补充构建上游未提供的 Debian 12（bookworm）ARM64 资产（默认跳过并复用上次发布），同时同步 `msm_drm_drv_video.so` VA-API 驱动，生成 `mesa-distribution-manifest` 与 `mesa-versions-manifest`。 | Mesa：`https://github.com/lfdevs/mesa-for-android-container`；媒体解码：`https://github.com/Goldzxcbug/droidspaces-media-decode`。 |
 | **构建 Hangover Wine 软件包**（`build-wine.yml`） | 构建各发行版 ARM64 原生 Hangover Wine 包并生成 `hangover-wine-manifest`；支持 `all` 或替换单个平台。 | `https://github.com/mikugirls/hangover.git` 的 `main` 分支。 |
+| **构建 Mission Center 软件包**（`build-mission-center.yml`） | 在目标发行版容器内原生编译并直接发布可安装的 `.deb` / `.rpm` / `.pkg.tar.zst` 原生包、独立 `install-mission-center.sh` 与 `mission-center-manifest`。 | `https://github.com/Goldzxcbug/mission-center.git` 的 `main` 分支（含容器与移动端 SoC 硬件适配）。 |
 | **Wine 开源替代字体**（`scripts/prepare-winefonts.sh`、`scripts/publish-winefonts.sh`） | 在本地从开源字体目录打包最高压缩率 `tar.xz`、校验 `FONT-LICENSES.tsv` 许可证清单，并发布 `winefonts` Release 与 `winefonts-manifest`。 | 由本地字体目录及 `FONT-LICENSES.tsv` 指定。 |
 | **构建 systemd 257 软件包**（`build-packages.yml`） | 应用 `patches/` 中的 Droidspaces 旧内核及新工具链兼容补丁，按发行版原生格式构建完整 systemd 257 包族并生成 `SHA256SUMS`。 | 各目标发行版原生打包规则与 `patches/*.patch`。 |
 | **发布 Droidspaces TUI**（`publish-tui.yml`） | 对 `scripts/package-tui.sh`、`scripts/render-standalone-installer.sh` 与 `scripts/tui/` 执行 `bash -n` 及 `shellcheck -S error` 检查，打包发布 `Gold-bug-tui.tar.gz`、`install-tui.sh` 与 `Gold-bug-tui-manifest`。 | 本仓库 `main` 分支的 `scripts/tui/`。 |

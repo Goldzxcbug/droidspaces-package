@@ -24,7 +24,7 @@ TARGET=''
 MODE=''
 declare -a ROOT_SCRIPTS=(
     droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh install-tui.sh
-    install-mesa.sh install-hangover-wine.sh install-winefonts.sh
+    install-mesa.sh install-hangover-wine.sh install-winefonts.sh install-mission-center.sh
     install-anland-kde.sh install-anland-gnome.sh install-anland-next.sh
     install-anland-niri.sh install-anland-hyprland.sh install-anland-mango.sh
     install-anland-denial.sh

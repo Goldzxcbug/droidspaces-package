@@ -210,6 +210,7 @@ ds_operation_record_packages() {
         denial) candidates=(denial xwayland xorg-x11-server-Xwayland) ;;
         anland-next) candidates=(anland-session) ;;
         hangover) candidates=(hangover-wine) ;;
+        mission-center) candidates=(mission-center) ;;
     esac
     for package in "${candidates[@]}"; do names["$package"]=1; done
     for package in "${!names[@]}"; do

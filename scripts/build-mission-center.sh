@@ -298,7 +298,7 @@ POSTRM
 
   chmod 0755 "$deb_root/DEBIAN/postinst" "$deb_root/DEBIAN/postrm"
 
-  deb_file="$PKG_DIR/mission-center_${deb_version}_arm64.deb"
+  deb_file="$PKG_DIR/mission-center-${BUILD_TARGET}_${deb_version}_arm64.deb"
   dpkg-deb --root-owner-group --build -Zxz "$deb_root" "$deb_file"
 
   log "校验 .deb 元数据与文件清单"
@@ -372,10 +372,13 @@ EOF
   rpmbuild --define "_topdir $rpm_top" -bb "$spec_file"
   rpm_file="$(find "$rpm_top/RPMS/aarch64" -maxdepth 1 -type f -name 'mission-center-*.rpm' | sed -n '1p')"
   [[ -f "$rpm_file" ]] || die "未生成 RPM 软件包"
-  cp -a "$rpm_file" "$PKG_DIR/"
+  local pkg_vr out_rpm
+  pkg_vr="$(rpm -qp --queryformat '%{VERSION}-%{RELEASE}' "$rpm_file")"
+  out_rpm="$PKG_DIR/mission-center-${BUILD_TARGET}-${pkg_vr}.aarch64.rpm"
+  cp -a "$rpm_file" "$out_rpm"
 
   log "在容器内做 DNF 实装冒烟测试"
-  dnf install -y --setopt=install_weak_deps=False "$PKG_DIR/$(basename "$rpm_file")"
+  dnf install -y --setopt=install_weak_deps=False "$out_rpm"
   /usr/bin/missioncenter-magpie --help >/dev/null
   test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
 }
@@ -411,56 +414,54 @@ EOF
 
   id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
   chown -R builder:builder "$pkg_work"
-  su -s /bin/bash builder -c "cd '$pkg_work' && makepkg -f --noconfirm"
+  su -s /bin/bash builder -c "cd '$pkg_work' && PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm"
 
-  pkg_file="$(find "$pkg_work" -maxdepth 1 -type f -name 'mission-center-*.pkg.tar.*' | sed -n '1p')"
+  pkg_file="$(find "$pkg_work" -maxdepth 1 -type f -name 'mission-center-*.pkg.tar.zst' | sed -n '1p')"
   [[ -f "$pkg_file" ]] || die "未生成 Arch 软件包"
-  cp -a "$pkg_file" "$PKG_DIR/"
+  local pkg_ver out_pkg
+  pkg_ver="$(pacman -Qp "$pkg_file" | awk 'NR == 1 {print $2}')"
+  out_pkg="$PKG_DIR/mission-center-${BUILD_TARGET}-${pkg_ver}-aarch64.pkg.tar.zst"
+  cp -a "$pkg_file" "$out_pkg"
 
   log "在容器内做 Pacman 实装冒烟测试"
-  pacman -U --noconfirm "$PKG_DIR/$(basename "$pkg_file")"
+  pacman -U --noconfirm "$out_pkg"
   /usr/bin/missioncenter-magpie --help >/dev/null
   test -f /usr/share/applications/io.missioncenter.MissionCenter.desktop
 }
 
 finalize_outputs() {
-  local build_time asset_arch archive_name bundle_root
+  local build_time pkg_file pkg_name
   build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  case "$BUILD_TARGET" in
-    ubuntu2604) asset_arch=arm64 ;;
-    fedora44|fedora45|arch) asset_arch=aarch64 ;;
-  esac
+
+  shopt -s nullglob
+  local -a pkg_files=(
+    "$PKG_DIR"/mission-center-"${BUILD_TARGET}"_*.deb
+    "$PKG_DIR"/mission-center-"${BUILD_TARGET}"-*.rpm
+    "$PKG_DIR"/mission-center-"${BUILD_TARGET}"-*.pkg.tar.zst
+  )
+  shopt -u nullglob
+  [[ "${#pkg_files[@]}" -eq 1 ]] || die "期望生成 1 个原生软件包，实际找到 ${#pkg_files[@]} 个"
+
+  pkg_file="${pkg_files[0]}"
+  pkg_name="$(basename "$pkg_file")"
+  cp -a "$pkg_file" "$OUTPUT_ROOT/$pkg_name"
 
   {
     printf 'format=1\n'
     printf 'target=%s\n' "$BUILD_TARGET"
     printf 'architecture=%s\n' "$(uname -m)"
+    printf 'package_name=%s\n' "$pkg_name"
     printf 'mission_center_repo=%s\n' "$MC_REPO"
     printf 'mission_center_commit=%s\n' "$MC_COMMIT"
     printf 'mission_center_version=%s\n' "$MC_VERSION"
     printf 'build_time=%s\n' "$build_time"
-  } > "$PKG_DIR/.mission-center-build-info"
+  } > "$OUTPUT_ROOT/mission-center-build-info-${BUILD_TARGET}.txt"
 
-  (
-    cd "$PKG_DIR"
-    shopt -s nullglob
-    local -a pkg_files=(mission-center_*.deb mission-center-*.rpm mission-center-*.pkg.tar.*)
-    [[ "${#pkg_files[@]}" -gt 0 ]] || die "未找到待校验的软件包文件"
-    sha256sum "${pkg_files[@]}" .mission-center-build-info > SHA256SUMS
-  )
-
-  bundle_root="/tmp/mission-center-bundle"
-  rm -rf "$bundle_root"
-  mkdir -p "$bundle_root/mission-center-packages/$BUILD_TARGET"
-  cp -a "$PKG_DIR/." "$bundle_root/mission-center-packages/$BUILD_TARGET/"
-
-  archive_name="mission-center-${BUILD_TARGET}-${MC_VERSION}-${asset_arch}.tar.gz"
-  tar -C "$bundle_root" -czf "$OUTPUT_ROOT/$archive_name" mission-center-packages
   if [[ -d "$CARGO_CACHE_DIR" ]]; then
     chmod -R a+rX "$CARGO_CACHE_DIR" 2>/dev/null || true
   fi
-  log "产物归档完成：$OUTPUT_ROOT/$archive_name"
-  ls -lh "$OUTPUT_ROOT/$archive_name" "$PKG_DIR"
+  log "原生软件包产物已就绪：$OUTPUT_ROOT/$pkg_name"
+  ls -lh "$OUTPUT_ROOT/$pkg_name"
 }
 
 main() {
