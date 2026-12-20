@@ -144,6 +144,33 @@ install_build_deps() {
   fi
 }
 
+install_blueprint_compiler_if_needed() {
+  case "$BUILD_TARGET" in
+    debian13|ubuntu2510|fedora43) ;;
+    *) return 0 ;;
+  esac
+
+  local bp_ver="0.22.2"
+  local bp_mm="${bp_ver%.*}"
+  local bp_sha="231d72efbac931c235ac3e022fe94982095c20d88721d9a8dcf60152f2017e07"
+  local bp_work="/tmp/blueprint-compiler-build"
+  local bp_tar="$bp_work/blueprint-compiler-${bp_ver}.tar.xz"
+
+  log "安装 blueprint-compiler ${bp_ver}（满足 Mission Center >= 0.19.0 构建要求）"
+  rm -rf "$bp_work"
+  mkdir -p "$bp_work"
+  curl -fsSL --retry 5 --retry-delay 3 \
+    "https://download.gnome.org/sources/blueprint-compiler/${bp_mm}/blueprint-compiler-${bp_ver}.tar.xz" \
+    -o "$bp_tar"
+  printf '%s  %s\n' "$bp_sha" "$bp_tar" | sha256sum -c -
+  tar -xf "$bp_tar" -C "$bp_work"
+  meson setup "$bp_work/build" "$bp_work/blueprint-compiler-${bp_ver}" \
+    --prefix=/usr --buildtype=release
+  ninja -C "$bp_work/build" install
+  rm -rf "$bp_work"
+  blueprint-compiler --version
+}
+
 install_rust_toolchain() {
   export RUSTUP_HOME="/tmp/rustup"
   export CARGO_HOME="/tmp/cargo"
@@ -616,6 +643,7 @@ finalize_outputs() {
 main() {
   mkdir -p "$OUTPUT_ROOT" "$PKG_DIR"
   install_build_deps
+  install_blueprint_compiler_if_needed
   install_rust_toolchain
   checkout_source
   apply_distro_compat_patches
