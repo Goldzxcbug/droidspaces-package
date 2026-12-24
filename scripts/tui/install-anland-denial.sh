@@ -21,10 +21,10 @@ readonly COMPONENT_ENV_PREFIX="ANLAND_DENIAL"
 readonly DEB_RECORD_PACKAGE="denial"
 readonly RPM_RECORD_PACKAGE="denial"
 readonly ARCH_RECORD_PACKAGE="denial"
-readonly -a DEB_FALLBACK_PACKAGES=(denial-anland-engine denial denial-desktop xwayland)
+readonly -a DEB_FALLBACK_PACKAGES=(denial-anland-engine denial denial-desktop denial-flutter-engine denial-plugin-manager xwayland)
 readonly -a RPM_UNINSTALL_PACKAGES=(denial-anland-engine denial denial-desktop xorg-x11-server-Xwayland)
 readonly -a ARCH_PACKAGES=(denial-anland-engine denial denial-desktop xorg-xwayland)
-readonly -a REMOVE_PACKAGES=(denial-anland-engine denial denial-desktop)
+readonly -a REMOVE_PACKAGES=(denial-anland-engine denial denial-desktop denial-flutter-engine denial-plugin-manager)
 readonly -a RESTORE_PACKAGES=()
 readonly -a AUXILIARY_PACKAGES=()
 readonly DNF_EXCLUDED_PACKAGES="denial*,xorg-x11-server-Xwayland*"
@@ -48,7 +48,7 @@ unset component_repository
 component_environment_value RELEASE_TAG RELEASE_TAG
 readonly ROLLING_RELEASE_TAG="anland-${COMPONENT_NAME}-packages"
 readonly MANIFEST_NAME="anland-${COMPONENT_NAME}-manifest"
-readonly MAX_ARCHIVE_BYTES=$((512 * 1024 * 1024))
+readonly MAX_ARCHIVE_BYTES=$((1024 * 1024 * 1024))
 readonly MAX_EXTRACTED_BYTES=$((2 * 1024 * 1024 * 1024))
 readonly SOURCE_PROBE_TIMEOUT_SECONDS=2
 readonly GITHUB_RELEASE_URL="https://github.com"
@@ -88,17 +88,13 @@ trap cleanup EXIT
 # Native package transactions preserve profile-specific remove/restore policy.
 install_deb_packages() {
     ds_operation_phase packages
-    local -a files packages
-    local file package
+    local -a files packages legacy_removals=()
+    local file package legacy
 
     command -v apt-get >/dev/null 2>&1 || die "未找到 apt-get。" "apt-get was not found."
     command -v dpkg-deb >/dev/null 2>&1 || die "未找到 dpkg-deb。" "dpkg-deb was not found."
     mapfile -t files < <(find "$PACKAGE_DIR" -maxdepth 1 -type f -name '*.deb' -print | sort)
     ((${#files[@]} > 0)) || die "没有可安装的 deb 包。" "No installable deb packages were found."
-
-    log "正在安装 ${#files[@]} 个 deb 包并自动处理依赖..." \
-        "Installing ${#files[@]} deb packages and resolving dependencies..."
-    apt-get install -y --reinstall --allow-downgrades --allow-change-held-packages "${files[@]}"
 
     for file in "${files[@]}"; do
         package="$(dpkg-deb -f "$file" Package)"
@@ -106,6 +102,20 @@ install_deb_packages() {
     done
     mapfile -t packages < <(printf '%s\n' "${packages[@]}" | sort -u)
     ((${#packages[@]} > 0)) || die "无法读取 deb 包名。" "Could not determine the deb package names."
+
+    # Earlier Ubuntu 26.04 releases used upstream package names before unifying
+    # on the denial-anland-engine / denial-desktop layout. Remove them in the
+    # same APT transaction so in-place upgrades do not hit file conflicts.
+    for legacy in denial-flutter-engine denial-plugin-manager; do
+        case " ${packages[*]} " in *" $legacy "*) continue ;; esac
+        if dpkg-query -W -f='${db:Status-Status}' "$legacy" 2>/dev/null | grep -Fqx installed; then
+            legacy_removals+=("${legacy}-")
+        fi
+    done
+
+    log "正在安装 ${#files[@]} 个 deb 包并自动处理依赖..." \
+        "Installing ${#files[@]} deb packages and resolving dependencies..."
+    apt-get install -y --reinstall --allow-downgrades --allow-change-held-packages "${files[@]}" "${legacy_removals[@]}"
 
     clear_stale_apt_holds "${packages[@]}"
     log "正在设置 APT hold..." "Applying APT holds..."
