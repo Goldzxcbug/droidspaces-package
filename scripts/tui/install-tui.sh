@@ -722,6 +722,7 @@ asset_metadata() {
     case "$name" in
         droidspaces-tui.sh) printf 'tui\t/usr/local/bin/droidspaces-tui' ;;
         droidspaces-gpu.sh) printf 'tui\t/usr/local/bin/droidspaces-gpu' ;;
+        droidspaces-zygone.sh) printf 'tui\t/usr/local/bin/droidspaces-zygone' ;;
         droidspaces-video.sh) printf 'tui\t/usr/local/bin/droidspaces-video.sh' ;;
         install-tui.sh) printf 'bootstrap\t-' ;;
         install-anland-kde.sh|install-anland-gnome.sh|install-anland-next.sh|install-anland-niri.sh|install-anland-hyprland.sh|install-anland-mango.sh|install-anland-denial.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh)
@@ -826,7 +827,7 @@ parse_files_manifest() {
         ASSET_NAMES+=("$asset"); ASSET_SHA256+=("$ROW_SHA"); ASSET_SIZES+=("$ROW_SIZE")
         ASSET_ROLES+=("$ROW_ROLE"); ASSET_TARGETS+=("$ROW_TARGET")
     done
-    for required in droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh install-tui.sh \
+    for required in droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh droidspaces-zygone.sh install-tui.sh \
         install-anland-{kde,gnome,next,niri,hyprland,mango,denial}.sh \
         install-{mesa,hangover-wine,winefonts,mission-center}.sh \
         lib/operation-common.sh lib/anland-{common,archive-common,compositor-common}.sh; do
@@ -926,7 +927,7 @@ select_updates() {
         selected["$index"]=1
         case "${ASSET_NAMES[$index]}" in
             install-anland-*.sh|lib/anland-*.sh) anland_changed=true; operation_changed=true ;;
-            droidspaces-tui.sh|droidspaces-gpu.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh|lib/operation-common.sh)
+            droidspaces-tui.sh|droidspaces-gpu.sh|droidspaces-zygone.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh|lib/operation-common.sh)
                 operation_changed=true
                 ;;
             lib/*) anland_changed=true ;;
@@ -949,7 +950,7 @@ select_updates() {
         for index in "${!ASSET_NAMES[@]}"; do
             asset_selected "${ASSET_ROLES[$index]}" "${ASSET_NAMES[$index]}" || continue
             case "${ASSET_NAMES[$index]}" in
-                droidspaces-tui.sh|droidspaces-gpu.sh|install-*.sh|lib/operation-common.sh)
+                droidspaces-tui.sh|droidspaces-gpu.sh|droidspaces-zygone.sh|install-*.sh|lib/operation-common.sh)
                     [[ "${ASSET_NAMES[$index]}" != install-tui.sh ]] || continue
                     [[ -z "${selected[$index]+present}" ]] || continue
                     SELECTED_INDEXES+=("$index")

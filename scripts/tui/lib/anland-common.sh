@@ -744,7 +744,31 @@ write_apt_hold_state() {
     printf '%s\n' "$@" | sort -u > "$APT_HOLD_STATE"
 }
 
+guard_zygone_backend() {
+    [[ "${UNINSTALL:-false}" != true ]] || return 0
+    [[ "${DROIDSPACES_ALLOW_BACKEND_SWITCH:-}" != 1 ]] || return 0
+    local config_path="${DESKTOP_CONFIG:-${DROIDSPACES_DESKTOP_CONFIG:-/etc/droidspaces-desktop.conf}}"
+    local line backend=''
+    [[ -f "$config_path" && ! -L "$config_path" && -r "$config_path" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*DISPLAY_BACKEND[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            backend="${BASH_REMATCH[1]}"
+            backend="${backend%"${backend##*[![:space:]]}"}"
+            backend="${backend#\"}"; backend="${backend%\"}"
+            backend="${backend#\'}"; backend="${backend%\'}"
+        fi
+    done < "$config_path"
+    if [[ "$backend" == zygone-wayland ]]; then
+        printf '[anland-%s] 警告：检测到当前容器使用 Zygone 显示后端（DISPLAY_BACKEND=zygone-wayland）。\n' "${COMPONENT_NAME:-installer}" >&2
+        printf '[anland-%s] 直接安装 Anland 补丁包会覆盖原版包并破坏 Zygone 配置；请改用 droidspaces-tui 或运行 droidspaces-zygone --switch-backend anland-wayland 执行完整模式切换。\n' "${COMPONENT_NAME:-installer}" >&2
+        printf '[anland-%s] Warning: Zygone display backend (DISPLAY_BACKEND=zygone-wayland) is active.\n' "${COMPONENT_NAME:-installer}" >&2
+        printf '[anland-%s] Installing Anland packages directly would overwrite stock packages and break Zygone; use droidspaces-tui or run droidspaces-zygone --switch-backend anland-wayland instead.\n' "${COMPONENT_NAME:-installer}" >&2
+        exit 1
+    fi
+}
+
 detect_target() {
+    guard_zygone_backend
     [[ -r /etc/os-release ]] || die '无法读取 /etc/os-release。' 'Unable to read /etc/os-release.'
     # shellcheck disable=SC1091
     source /etc/os-release

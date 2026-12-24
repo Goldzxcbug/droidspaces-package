@@ -224,6 +224,7 @@ require_root() {
         "ANLAND_KDE_ARCHIVE_NAME=$ARCHIVE_NAME" \
         "DROIDSPACES_COMPONENT_STATE_DIR=$COMPONENT_STATE_DIR" \
         "DROIDSPACES_DESKTOP_CONFIG=$DESKTOP_CONFIG" \
+        "DROIDSPACES_ALLOW_BACKEND_SWITCH=${DROIDSPACES_ALLOW_BACKEND_SWITCH:-}" \
         bash "$script_path" "$@"; then
         status=0
     else

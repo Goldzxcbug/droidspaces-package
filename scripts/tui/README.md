@@ -33,11 +33,13 @@ droidspaces-tui --json
 
 | 入口 | 操作 |
 | --- | --- |
-| `[1] Mesa + VA-API` | 安装、切换或卸载 Mesa，配置 OpenGL/Vulkan，管理视频驱动。 |
-| `[2] Anland` | 安装、更新或卸载当前桌面的 Anland 组件。 |
+| `[1] Mesa + VA-API` | 安装、切换或卸载 Mesa，配置 OpenGL/Vulkan 与 Zygone Mesa 兼容选项，管理视频驱动。 |
+| `[2] Anland / Zygone` | `anland-wayland` 下管理当前桌面的 Anland 组件；`zygone-wayland` 下直接打开 `droidspaces-zygone` 实时控制与体检界面，并跳过 Anland 网络版本查询。 |
 | `[3] Hangover Wine` | 管理 Hangover Wine。 |
 | `[4] Wine 字体` | 管理 Wine 字体包。 |
 | `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM）。 |
+| `B` | 切换显示模式（`Anland Wayland ↔ Zygone Wayland` 双向切换）。 |
+| `Z` | 非 Zygone 后端下检测到 `/run/zygone` 已挂载时，打开 Zygone 控制与体检界面。 |
 | `F` | 强制刷新组件状态。 |
 | `C` | 清理 Hangover Release 清单或下载缓存。 |
 | `U` | 检查更新，更新 TUI、受管安装脚本或全部。 |
@@ -67,11 +69,30 @@ KDE、GNOME、Niri、Hyprland、Mango、Denial 安装成功后，会将 `DESKTOP
 
 卸载 Mesa、KWin、Mutter 或 compositor 补丁会恢复发行版图形包；Hangover Wine 和 Wine 字体会移除各自的软件包或受管目录。Next session 单独管理 `anland-session` 包和用户服务。
 
+## Zygone 控制与双模式切换
+
+`droidspaces-zygone`（安装路径 `/usr/local/bin/droidspaces-zygone`）提供 Zygone 实时控制、运行状态体检、配置修复及 `Anland Wayland ↔ Zygone Wayland` 双向模式切换。
+
+```bash
+droidspaces-zygone
+droidspaces-zygone --status
+droidspaces-zygone --json
+droidspaces-zygone --set rotate 90
+droidspaces-zygone --set scale 125
+droidspaces-zygone --repair-config
+droidspaces-zygone --switch-backend zygone-wayland
+droidspaces-zygone --switch-backend anland-wayland --source cnb
+```
+
+- **实时控制（免 root，立即生效）**：带超时保护向 `/run/zygone/control` 写入 `touchpad on|off`、`mouse 10..1000`、`rotate 0|90|180|270`、`scale 50..300`、`brightness 1..100`、`cutout on|off`，并将最近一次由 TUI 下发的值记录在 `~/.local/state/droidspaces-tui/zygone-last.env`。
+- **运行体检与维护**：检查 `/run/zygone` 桥接文件、`desktop-session.service`、PipeWire 音频配置、`/etc/environment` 冲突项、GPU 权限及 GNOME/Niri/Hyprland/KDE 专属运行项，并支持一键修复 Zygone 容器配置。
+- **双模式切换（均要求 ARM64）**：KDE / KDE mobile / GNOME 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM；Niri 支持 Fedora 43/44/45 与 Arch Linux ARM；Hyprland 支持 Arch Linux ARM。采用两阶段安全执行（先完成软件包与运行时变更，再以事务锁备份并更新配置文件），且在 `DISPLAY_BACKEND=zygone-wayland` 下直接执行 `install-anland-*` 会自动拦截防误装。
+
 ## OpenGL 与 Vulkan
 
-Mesa 页可配置 OpenGL 的 Freedreno KGSL、Zink、LLVMpipe、Softpipe，以及 Vulkan 的 Turnip、Lavapipe。Zink 使用选定的 Vulkan 驱动；原生 Vulkan 程序也使用该驱动。Vulkan 默认选项清除 `/etc/environment` 中的 `VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES`，由 Loader 自动发现；其他位置的变量仍可能影响结果。
+Mesa 页可配置 OpenGL 的 Freedreno KGSL、Zink、LLVMpipe、Softpipe、VirGL（`virpipe`），以及 Vulkan 的 Turnip、Lavapipe。Zink 使用选定的 Vulkan 驱动；原生 Vulkan 程序也使用该驱动。在 `zygone-wayland` 后端下：KGSL 仅写入 `MESA_LOADER_DRIVER_OVERRIDE=kgsl` 与 `FD_FORCE_KGSL=1`（不写 `GALLIUM_DRIVER=kgsl` 以避免 XWayland OpenGL 崩溃），Zink 会自动附带 `MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3=1`，切换模式时自动清理 `FD_FORCE_KGSL` 残留。此外可独立开关 Zygone Mesa 兼容选项（`MESA_DRI3_DISABLE_PRESENT_WAIT_FENCE=0`、`DMD_VA_BO_SYNC=0`）。Vulkan 默认选项清除 `/etc/environment` 中的 `VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES`，由 Loader 自动发现；其他位置的变量仍可能影响结果。
 
-也可运行 `droidspaces-gpu` 单独打开菜单。配置写入 `/etc/environment`，备份为 `/etc/environment.droidspaces-gpu.bak`，重启容器后生效。绿色表示当前 TUI 进程环境指定的路径；未指定环境变量时仍可能由系统自动加载驱动。
+也可运行 `droidspaces-gpu` 单独打开菜单（支持 `--status`、`--set`、`--set-option`）。配置写入 `/etc/environment`，备份为 `/etc/environment.droidspaces-gpu.bak`，`zygone-wayland` 下可重启 `desktop-session.service` 或重启容器生效，其他后端重启容器后生效。绿色表示当前 TUI 进程环境指定的路径；未指定环境变量时仍可能由系统自动加载驱动。
 
 Vulkan 清单从系统和 XDG 目录查找，也可输入 JSON 绝对路径。检查清单需要 Python 3 或 jq。清单和引用的 64 位驱动库必须能被应用用户读取和加载；文件存在不保证设备支持。
 
@@ -115,8 +136,9 @@ droidspaces-video.sh --interval 2 --no-color
 
 | 文件 | 维护内容 |
 | --- | --- |
-| `droidspaces-tui.sh` | 主菜单、组件状态、版本查询和更新入口。 |
-| `droidspaces-gpu.sh`、`droidspaces-video.sh` | GPU 配置与视频会话监控。 |
+| `droidspaces-tui.sh` | 主菜单、后端感知、组件状态、版本查询和更新入口。 |
+| `droidspaces-zygone.sh` | Zygone 实时控制、运行状态体检、配置修复与 Anland ↔ Zygone 双模式切换。 |
+| `droidspaces-gpu.sh`、`droidspaces-video.sh` | GPU 配置（含 Zygone 兼容项）与视频会话监控。 |
 | `install-tui.sh` | TUI 安装、更新、校验和失败恢复。 |
 | `install-anland-*.sh` | 各 Anland 组件的配置和专用安装、卸载步骤。 |
 | `lib/operation-common.sh` | TUI、GPU 配置与各组件安装器共用的修改锁、日志、阶段状态、备份和恢复函数（`install-tui.sh` 独立内联副本；Mesa、Hangover Wine 与 Wine 字体独立 Release 资产由 `scripts/render-standalone-installer.sh` 在发布时内联）。 |

@@ -20,6 +20,9 @@ readonly GPU_HELPER_LOCAL="$SCRIPT_DIR/droidspaces-gpu.sh"
 readonly GPU_HELPER_INSTALLED="/usr/local/bin/droidspaces-gpu"
 readonly VIDEO_HELPER_LOCAL="$SCRIPT_DIR/droidspaces-video.sh"
 readonly VIDEO_HELPER_INSTALLED="/usr/local/bin/droidspaces-video.sh"
+readonly ZYGONE_HELPER_LOCAL="$SCRIPT_DIR/droidspaces-zygone.sh"
+readonly ZYGONE_HELPER_INSTALLED="/usr/local/bin/droidspaces-zygone"
+readonly ZYGONE_DIR="${DROIDSPACES_ZYGONE_DIR:-/run/zygone}"
 readonly FONTS_DIR="${DROIDSPACES_FONTS_DIR:-/usr/local/share/fonts/winefonts}"
 readonly HANGOVER_CACHE_DIR="/var/cache/hangover-wine"
 readonly HANGOVER_MANIFEST_NAME="hangover-wine-manifest"
@@ -68,6 +71,12 @@ DESKTOP_PROFILE=""
 DESKTOP_COMPONENT=""
 DESKTOP_COMPONENT_LABEL=""
 DESKTOP_COMPONENT_MODE="choose"
+DISPLAY_BACKEND=""
+ZYGONE_AVAILABLE=false
+ZYGONE_SOCKET_READY=false
+ZYGONE_CONTROL_READY=false
+ZYGONE_SPEAKER_READY=false
+ZYGONE_STATE="unmounted"
 MENU_INPUT_BUFFER=""
 MENU_CHOICE=""
 MENU_ESCAPE_SEQUENCE=""
@@ -285,10 +294,53 @@ set_desktop_component() {
     esac
 }
 
+desktop_profile_label() {
+    case "$1" in
+        kde) printf 'KDE' ;;
+        kde-mobile) printf 'KDE mobile' ;;
+        gnome) printf 'GNOME' ;;
+        niri) printf 'Niri' ;;
+        hyprland) printf 'Hyprland' ;;
+        mango) printf 'Mango' ;;
+        denial) printf 'Denial' ;;
+        anland-next) printf 'Anland Next' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+detect_zygone_bridge() {
+    ZYGONE_AVAILABLE=false
+    ZYGONE_SOCKET_READY=false
+    ZYGONE_CONTROL_READY=false
+    ZYGONE_SPEAKER_READY=false
+    ZYGONE_STATE="unmounted"
+    if [[ -d "$ZYGONE_DIR" ]]; then
+        ZYGONE_AVAILABLE=true
+        [[ -S "$ZYGONE_DIR/wayland-0" ]] && ZYGONE_SOCKET_READY=true
+        [[ -p "$ZYGONE_DIR/control" && -w "$ZYGONE_DIR/control" ]] && ZYGONE_CONTROL_READY=true
+        [[ -p "$ZYGONE_DIR/speaker" ]] && ZYGONE_SPEAKER_READY=true
+        if [[ "$ZYGONE_SOCKET_READY" == true && "$ZYGONE_CONTROL_READY" == true ]]; then
+            ZYGONE_STATE="connected"
+        else
+            ZYGONE_STATE="waiting_host"
+        fi
+    fi
+}
+
+zygone_status_display() {
+    case "$ZYGONE_STATE" in
+        connected) printf '%b%s%b' "$COLOR_GREEN" "$(msg '已连接' 'Connected')" "$COLOR_RESET" ;;
+        waiting_host) printf '%b%s%b' "$COLOR_YELLOW" "$(msg '等待宿主机' 'Waiting for host')" "$COLOR_RESET" ;;
+        *) printf '%b%s%b' "$COLOR_DIM" "$(msg '未挂载' 'Not mounted')" "$COLOR_RESET" ;;
+    esac
+}
+
 detect_desktop_component() {
-    local line desktop="" desktop_lines=0
+    local line desktop="" backend="" desktop_lines=0 backend_lines=0
 
     set_desktop_component none
+    DISPLAY_BACKEND=""
+    detect_zygone_bridge
 
     if [[ -e "$DESKTOP_CONFIG" || -L "$DESKTOP_CONFIG" ]]; then
         if [[ -f "$DESKTOP_CONFIG" && ! -L "$DESKTOP_CONFIG" && -r "$DESKTOP_CONFIG" ]]; then
@@ -296,14 +348,38 @@ detect_desktop_component() {
                 case "$line" in
                     DESKTOP=*)
                         desktop="${line#DESKTOP=}"
+                        desktop="${desktop%"${desktop##*[![:space:]]}"}"
+                        desktop="${desktop#\"}"; desktop="${desktop%\"}"
+                        desktop="${desktop#\'}"; desktop="${desktop%\'}"
                         ((desktop_lines += 1))
+                        ;;
+                    DISPLAY_BACKEND=*)
+                        backend="${line#DISPLAY_BACKEND=}"
+                        backend="${backend%"${backend##*[![:space:]]}"}"
+                        backend="${backend#\"}"; backend="${backend%\"}"
+                        backend="${backend#\'}"; backend="${backend%\'}"
+                        ((backend_lines += 1))
                         ;;
                 esac
             done < "$DESKTOP_CONFIG"
+            if ((backend_lines == 1)); then
+                case "$backend" in
+                    x11|anland-wayland|zygone-wayland) DISPLAY_BACKEND="$backend" ;;
+                esac
+            fi
             if ((desktop_lines == 1)) && \
                 [[ "$desktop" =~ ^(none|[a-z][a-z0-9-]*)$ ]]; then
                 set_desktop_component "$desktop"
             fi
+        fi
+        if [[ "$DISPLAY_BACKEND" == zygone-wayland ]]; then
+            DESKTOP_COMPONENT=""
+            DESKTOP_COMPONENT_MODE="zygone"
+            DESKTOP_COMPONENT_LABEL="Zygone ($(desktop_profile_label "$DESKTOP_PROFILE"))"
+        elif [[ "$DISPLAY_BACKEND" == x11 ]]; then
+            DESKTOP_COMPONENT=""
+            DESKTOP_COMPONENT_LABEL=""
+            DESKTOP_COMPONENT_MODE="choose"
         fi
         return
     fi
@@ -1036,12 +1112,18 @@ source_record_path() {
 print_component_diagnostics() {
     local component first=true source_record
     source_record="$(source_record_path)"
+    detect_zygone_bridge
     if [[ "$STATUS_OUTPUT" == json ]]; then
         printf '{"format":1,"tui_version":"%s","source":' "$TUI_VERSION"
         json_string "$(component_download_base)"
         printf ',"system":'; json_string "$SYSTEM_ID:$SYSTEM_VERSION"
         printf ',"architecture":'; json_string "$ARCHITECTURE"
-        printf ',"source_record":'; json_string "$source_record"
+        printf ',"desktop":'; json_string "$DESKTOP_PROFILE"
+        printf ',"display_backend":'; json_string "$DISPLAY_BACKEND"
+        printf ',"zygone":{"available":%s,"socket":%s,"control":%s,"speaker":%s,"state":' \
+            "$ZYGONE_AVAILABLE" "$ZYGONE_SOCKET_READY" "$ZYGONE_CONTROL_READY" "$ZYGONE_SPEAKER_READY"
+        json_string "$ZYGONE_STATE"
+        printf '},"source_record":'; json_string "$source_record"
         printf ',"update_record":"/var/lib/droidspaces-tui/operations/installed-tui.tsv","components":['
         for component in "${COMPONENT_NAMES[@]}"; do
             component_visible "$component" || continue
@@ -1057,6 +1139,10 @@ print_component_diagnostics() {
         printf ']}\n'
     else
         printf 'Droidspaces TUI %s · %s · %s\n' "$TUI_VERSION" "$SYSTEM_LABEL" "$(source_label)"
+        printf '%s: %s | %s: %s | Zygone: %s\n' \
+            "$(msg '桌面' 'Desktop')" "$(desktop_profile_label "$DESKTOP_PROFILE")" \
+            "$(msg '显示后端' 'Display backend')" "${DISPLAY_BACKEND:-unset}" \
+            "$(ui_plain "$(zygone_status_display)") ($ZYGONE_STATE)"
         printf '%s\n' "$(msg "来源记录：$source_record" "Source record: $source_record")"
         for component in "${COMPONENT_NAMES[@]}"; do
             component_visible "$component" || continue
@@ -1559,6 +1645,7 @@ component_visible() {
     case "$1" in
         mesa|hangover|fonts|mission-center) return 0 ;;
         kde|gnome|niri|hyprland|mango|denial|anland-next)
+            [[ "$DISPLAY_BACKEND" != zygone-wayland ]] || return 1
             [[ "$DESKTOP_COMPONENT_MODE" == choose || "$DESKTOP_COMPONENT" == "$1" ]] ;;
         *) return 1 ;;
     esac
@@ -1997,6 +2084,16 @@ gpu_helper() {
     bash "$helper" "$@"
 }
 
+zygone_helper() {
+    local helper="$ZYGONE_HELPER_INSTALLED"
+    [[ ! -f "$ZYGONE_HELPER_LOCAL" ]] || helper="$ZYGONE_HELPER_LOCAL"
+    if [[ ! -f "$helper" || ! -r "$helper" ]]; then
+        printf '%s\n' "$(msg 'Zygone 控制脚本未安装，请更新 TUI。' 'Zygone helper is missing; update the TUI.')" >&2
+        return 1
+    fi
+    bash "$helper" "$@"
+}
+
 gpu_status_display() {
     local scope="$1" api="$2" value
     if ! value="$(gpu_helper --status "$scope" "$api" 2>/dev/null)"; then
@@ -2171,11 +2268,14 @@ draw_component_menu_content() {
 }
 
 draw_main_menu_content() {
+    detect_zygone_bridge
     draw_header "$(msg '组件管理' 'Components')"
     ui_blank
     ui_group "$(msg '图形与桌面' 'Graphics & desktop')"
     print_component_status 1 'Mesa + VA-API' mesa
-    if [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
+    if [[ "$DESKTOP_COMPONENT_MODE" == zygone ]]; then
+        ui_status_row 2 "$DESKTOP_COMPONENT_LABEL" "$(zygone_status_display)"
+    elif [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
         print_component_status 2 "$DESKTOP_COMPONENT_LABEL" "$DESKTOP_COMPONENT"
     else
         ui_status_row 2 "$(msg 'Anland 桌面/会话' 'Anland desktop/session')" "$(desktop_selection_status_display)"
@@ -2192,6 +2292,11 @@ draw_main_menu_content() {
     ui_action_pair S "$(msg '软件源设置' 'Source settings')" C "$(msg '清理下载缓存' 'Clean download cache')"
     ui_action_pair R "$(msg '回收镜像空间' 'Reclaim image space')" U "$(msg '检查与安装更新' 'Check & install updates')"
     ui_action_pair F "$(msg '刷新组件状态' 'Refresh component status')" A "$(msg '关于与支持范围' 'About & support')"
+    if [[ "$DISPLAY_BACKEND" != zygone-wayland && "$ZYGONE_AVAILABLE" == true ]]; then
+        ui_action_pair B "$(msg '切换显示模式' 'Display backend')" Z "$(msg 'Zygone 控制' 'Zygone control')"
+    else
+        ui_action B "$(msg '切换显示模式' 'Display backend')" "$(msg 'Anland ↔ Zygone 双向切换' 'Switch Anland ↔ Zygone')"
+    fi
     ui_footer Q "$(msg '退出' 'Quit')"
 }
 
@@ -2939,8 +3044,11 @@ show_about() {
         'Mission Center（容器与移动端 SoC 硬件适配版）支持 Ubuntu 26.04、Fedora 44/45 与 Arch Linux ARM（ARM64）。' \
         'Mission Center (container & mobile SoC edition) supports Ubuntu 26.04, Fedora 44/45, and Arch Linux ARM on ARM64.')"
     printf '\n%s\n' "$(msg \
-        '桌面更新项根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 字段选择。' \
-        'The desktop update entry is selected by the DESKTOP field in /etc/droidspaces-desktop.conf.')"
+        '桌面更新项根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Zygone 后端进入 Zygone 实时控制与体检工具，Anland 后端进入对应组件维护。' \
+        'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: Zygone backend opens Zygone live control & diagnostics, while Anland backend manages Anland packages.')"
+    printf '\n%s\n' "$(msg \
+        'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE/KDE mobile/GNOME 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45、Arch Linux ARM；Niri 支持 Fedora 43/44/45 与 Arch Linux ARM；Hyprland 支持 Arch Linux ARM。' \
+        'Zygone and Anland ↔ Zygone switching support (ARM64): KDE/KDE mobile/GNOME on Debian 13, Ubuntu 26.04, Fedora 43/44/45, Arch Linux ARM; Niri on Fedora 43/44/45 and Arch Linux ARM; Hyprland on Arch Linux ARM.')"
     printf '\n%s\n' "$(msg "构建来源记录：$source_record" "Build source record: $source_record")"
     printf '%s\n' "$(msg '后续更新记录：/var/lib/droidspaces-tui/operations/installed-tui.tsv' 'Installed update record: /var/lib/droidspaces-tui/operations/installed-tui.tsv')"
     pause_menu
@@ -2968,13 +3076,16 @@ main_menu() {
         choice="$MENU_CHOICE"
         [[ -n "$choice" ]] || continue
         case "${choice,,}" in
-            0|1|2|3|4|5|q|s|c|r|u|a|f) restore_dynamic_menu_echo ;;
+            0|1|2|3|4|5|q|s|c|r|u|a|f|b|z) restore_dynamic_menu_echo ;;
             *) continue ;;
         esac
         case "${choice,,}" in
             1) component_menu "mesa" "Mesa + VA-API" ;;
             2)
-                if [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
+                if [[ "$DESKTOP_COMPONENT_MODE" == zygone ]]; then
+                    zygone_helper || pause_menu
+                    COMPONENT_REFRESH_REQUIRED=true
+                elif [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
                     component_menu "$DESKTOP_COMPONENT" "$DESKTOP_COMPONENT_LABEL"
                 else
                     desktop_component_selection_menu
@@ -2988,6 +3099,16 @@ main_menu() {
             r) reclaim_sparse_storage ;;
             u) manage_updates ;;
             a) show_about ;;
+            b)
+                zygone_helper --switch-menu --source "$DOWNLOAD_SOURCE" || pause_menu
+                COMPONENT_REFRESH_REQUIRED=true
+                ;;
+            z)
+                if [[ "$ZYGONE_AVAILABLE" == true || "$DISPLAY_BACKEND" == zygone-wayland ]]; then
+                    zygone_helper || pause_menu
+                    COMPONENT_REFRESH_REQUIRED=true
+                fi
+                ;;
             f) FORCE_COMPONENT_REFRESH=true; COMPONENT_REFRESH_REQUIRED=true ;;
             q|0) return ;;
         esac
