@@ -1,0 +1,50 @@
+name: 测试构建 Hangover Wine 软件包（不发布）
+run-name: 测试构建 Hangover Wine 软件包 ${{ github.run_number }}
+
+on:
+  push:
+    branches:
+      # 允许在尚未合并到 main 时推送该分支触发只读测试构建。
+      - hangover-goldzxcbug
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: 构建全部目标，或只构建一个目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ubuntu2404
+          - ubuntu2510
+          - ubuntu2604
+          - debian13
+          - fedora43
+          - fedora44
+          - fedora45
+          - arch
+      hangover_ref:
+        description: 要测试的 Hangover 分支、标签或提交（必须是已推送的远端 ref）
+        required: true
+        type: string
+        default: dev
+      hangover_repo:
+        description: Hangover Git 仓库地址
+        required: true
+        type: string
+        default: https://github.com/Goldzxcbug/hangover.git
+
+permissions:
+  contents: read
+
+jobs:
+  test-build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-wine-core.yml
+    with:
+      build_target: ${{ inputs.build_target }}
+      hangover_ref: ${{ inputs.hangover_ref }}
+      hangover_repo: ${{ inputs.hangover_repo }}
+      publish_release: false
+      publish_cnb: false
