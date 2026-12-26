@@ -181,75 +181,27 @@ on:
         required: true
         type: string
         default: main
-      # —— Zygone 原版 Niri ——
+      # —— Zygone 原版合成器（复用上方各合成器的 *_target 目标选择） ——
       build_zygone_niri:
-        description: 构建 Zygone 原版 Niri ARM64 软件包（Ubuntu 26.04 / Debian 13，不替换 Xwayland）
+        description: 构建 Zygone 原版 Niri ARM64 软件包（复用 niri_target，仅 Ubuntu 26.04 / Debian 13）
         required: true
         type: boolean
         default: true
-      zygone_niri_target:
-        description: Zygone Niri 构建目标
-        required: true
-        type: choice
-        default: all
-        options:
-          - all
-          - ubuntu2604
-          - debian13
-      # —— Zygone 原版 Hyprland ——
       build_zygone_hyprland:
-        description: 构建 Zygone 原版 Hyprland ARM64 软件包（Fedora 43/44/45，不替换 Xwayland）
+        description: 构建 Zygone 原版 Hyprland ARM64 软件包（复用 hyprland_target，仅 Fedora 43/44/45）
         required: true
         type: boolean
         default: true
-      zygone_hyprland_target:
-        description: Zygone Hyprland 构建目标
-        required: true
-        type: choice
-        default: all
-        options:
-          - all
-          - fedora43
-          - fedora44
-          - fedora45
-      # —— Zygone 原版 Mango ——
       build_zygone_mango:
-        description: 构建 Zygone 原版 MangoWC ARM64 软件包（全 6 发行版，wlroots 启用 wayland 后端）
+        description: 构建 Zygone 原版 MangoWC ARM64 软件包（复用 mango_target，全 6 发行版）
         required: true
         type: boolean
         default: true
-      zygone_mango_target:
-        description: Zygone Mango 构建目标
-        required: true
-        type: choice
-        default: all
-        options:
-          - all
-          - ubuntu2604
-          - debian13
-          - fedora43
-          - fedora44
-          - fedora45
-          - arch
-      # —— Zygone Denial ——
       build_zygone_denial:
-        description: 构建 Zygone Denial ARM64 软件包（全 6 发行版，winit 嵌套 Wayland 后端，复用 Anland Flutter 引擎）
+        description: 构建 Zygone Denial ARM64 软件包（复用 denial_target，全 6 发行版 winit 后端）
         required: true
         type: boolean
         default: true
-      zygone_denial_target:
-        description: Zygone Denial 构建目标
-        required: true
-        type: choice
-        default: all
-        options:
-          - all
-          - ubuntu2604
-          - debian13
-          - fedora43
-          - fedora44
-          - fedora45
-          - arch
 
 permissions:
   contents: write
@@ -420,7 +372,7 @@ jobs:
     with:
       compositor: niri
       display_name: Niri
-      target: ${{ inputs.zygone_niri_target || 'all' }}
+      target: ${{ inputs.niri_target || 'all' }}
       publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
     secrets:
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
@@ -433,7 +385,7 @@ jobs:
     with:
       compositor: hyprland
       display_name: Hyprland
-      target: ${{ inputs.zygone_hyprland_target || 'all' }}
+      target: ${{ inputs.hyprland_target || 'all' }}
       publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
     secrets:
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
@@ -446,7 +398,7 @@ jobs:
     with:
       compositor: mango
       display_name: Mango
-      target: ${{ inputs.zygone_mango_target || 'all' }}
+      target: ${{ inputs.mango_target || 'all' }}
       publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
     secrets:
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
@@ -459,7 +411,7 @@ jobs:
     with:
       compositor: denial
       display_name: Denial
-      target: ${{ inputs.zygone_denial_target || 'all' }}
+      target: ${{ inputs.denial_target || 'all' }}
       anland_repo: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
       anland_ref: ${{ inputs.anland_ref || 'legacy' }}
       publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
