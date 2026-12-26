@@ -235,6 +235,7 @@ rustc --version
 cargo --version
 
 log "Building deniald and denialctl with --features winit"
+export DENIAL_BUILD_VERSION="$DENIAL_VERSION"
 cargo build \
     --manifest-path "$SRC_DIR/denial/compositor/Cargo.toml" \
     --release \

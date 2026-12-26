@@ -120,6 +120,26 @@ if [[ ! "$HYPRLAND_VERSION" =~ ^[0-9][0-9A-Za-z.+~_]*$ ]]; then
 fi
 log "Building vanilla Hyprland $HYPRLAND_VERSION ($HYPRLAND_COMMIT)"
 
+if [[ "$BUILD_TARGET" == fedora43 ]]; then
+    # Fedora 43's libstdc++ predates C++23 std::ranges::starts_with and std::string_view::subview.
+    python3 - "$SOURCE_ROOT/hyprland" <<'PY_F43_COMPAT'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+misc = root / "src/helpers/MiscFunctions.cpp"
+text = misc.read_text()
+old = "std::ranges::starts_with(str_view, prefixes)"
+new = "(std::ranges::mismatch(str_view, prefixes).in2 == prefixes.end())"
+if old in text:
+    misc.write_text(text.replace(old, new, 1))
+s1 = root / "src/ipc/s1/S1.cpp"
+text = s1.read_text()
+old = "request.subview(i, 2)"
+new = "std::string_view(request).substr(i, 2)"
+if old in text:
+    s1.write_text(text.replace(old, new, 1))
+PY_F43_COMPAT
+fi
+
 export PATH="$TOOLS/bin:$STAGE$PREFIX/bin:$PATH"
 export PKG_CONFIG_PATH="$TOOLS/lib/pkgconfig:$TOOLS/share/pkgconfig:$STAGE$PREFIX/lib/pkgconfig:$STAGE$PREFIX/share/pkgconfig"
 export CMAKE_PREFIX_PATH="$TOOLS:$STAGE$PREFIX"

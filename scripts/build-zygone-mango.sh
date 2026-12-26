@@ -233,10 +233,10 @@ MANGO_COMMIT="$(git -C "$SRC_DIR/mango" rev-parse HEAD)"
 # Build wlroots with drm,libinput (the Wayland nested backend is built unconditionally by wlroots
 # whenever wayland-client is present; -Dbackends only lists auto/drm/libinput/x11).
 build_meson_into_stage wlroots "$SRC_DIR/wlroots" \
-    -Dexamples=false -Dbackends=drm,libinput -Drenderers=gles2 \
+    -Dwerror=false -Dexamples=false -Dbackends=drm,libinput -Drenderers=gles2 \
     -Dallocators=gbm -Dsession=enabled -Dlibliftoff=disabled -Dxwayland=enabled
 
-if ! nm -D "$STAGE_DIR$PREFIX/lib"/libwlroots*.so* 2>/dev/null | grep -Eq ' T wlr_wl_backend_create$'; then
+if ! nm -D "$STAGE$PREFIX/lib"/libwlroots*.so* 2>/dev/null | grep -Eq ' T wlr_wl_backend_create$'; then
     die "wlroots was not built with the Wayland nested backend (missing wlr_wl_backend_create)"
 fi
 
