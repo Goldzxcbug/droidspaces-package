@@ -3181,8 +3181,8 @@ show_about() {
         '此工具统一调用仓库内的独立安装器；下载、校验、安装和软件包管理仍由各安装器负责。' \
         'This tool dispatches the standalone installers. Each installer owns download, verification, installation, and package management.')"
     printf '\n%s\n' "$(msg \
-        'Wayland 桌面组件（Anland：KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session；Zygone 原版预编译包：Niri [Debian 13/Ubuntu 26.04]、Hyprland [Fedora 43/44/45]、Mango [全 6 发行版]）均要求 ARM64 架构。' \
-        'Wayland desktop components (Anland: KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session; Zygone prebuilt compositors: Niri [Debian 13/Ubuntu 26.04], Hyprland [Fedora 43/44/45], Mango [all 6 distros]) require ARM64.')"
+        'Wayland 桌面组件（Anland：KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session；Zygone 原版预编译包：Niri [Debian 13/Ubuntu 26.04]、Hyprland [Fedora 43/44/45]、Mango / Denial [全 6 发行版]）均要求 ARM64 架构。' \
+        'Wayland desktop components (Anland: KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session; Zygone prebuilt compositors: Niri [Debian 13/Ubuntu 26.04], Hyprland [Fedora 43/44/45], Mango / Denial [all 6 distros]) require ARM64.')"
     printf '\n%s\n' "$(msg \
         'Mission Center（容器与移动端 SoC 硬件适配版）支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 与 Arch Linux ARM（ARM64）。' \
         'Mission Center (container & mobile SoC edition) supports Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux ARM on ARM64.')"
@@ -3190,8 +3190,8 @@ show_about() {
         '桌面入口根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Zygone 后端进入 Zygone 实时控制与体检工具，Anland 后端进入对应组件维护；未配置桌面时可统一选择 Anland 或 Zygone 组件。' \
         'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: Zygone backend opens Zygone live control & diagnostics, Anland backend manages Anland packages, and unconfigured profiles open the unified Anland/Zygone selector.')"
     printf '\n%s\n' "$(msg \
-        'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE、KDE mobile、GNOME、Niri、Hyprland、Mango 均完整支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM。' \
-        'Zygone and Anland ↔ Zygone switching support (ARM64): KDE, KDE mobile, GNOME, Niri, Hyprland, and Mango are all supported across Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM.')"
+        'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE、KDE mobile、GNOME、Niri、Hyprland、Mango、Denial 均完整支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM。' \
+        'Zygone and Anland ↔ Zygone switching support (ARM64): KDE, KDE mobile, GNOME, Niri, Hyprland, Mango, and Denial are all supported across Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM.')"
     printf '\n%s\n' "$(msg "构建来源记录：$source_record" "Build source record: $source_record")"
     printf '%s\n' "$(msg '后续更新记录：/var/lib/droidspaces-tui/operations/installed-tui.tsv' 'Installed update record: /var/lib/droidspaces-tui/operations/installed-tui.tsv')"
     pause_menu

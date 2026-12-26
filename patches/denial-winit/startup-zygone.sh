@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DENIAL_ZYGONE_PREFIX="${DENIAL_ZYGONE_PREFIX:-/usr/lib/zygone-denial/wm}"
+LAUNCHER="$(readlink -f -- "${BASH_SOURCE[0]}")"
+LAUNCHER_BIN="$(dirname -- "$LAUNCHER")"
+[[ "${LAUNCHER_BIN##*/}" == bin ]] || LAUNCHER_BIN=/usr/bin
+PREFIX="${DENIAL_PREFIX:-$(dirname -- "$LAUNCHER_BIN")}"
+[[ "$PREFIX" == /* ]] || { printf 'denial-zygone: DENIAL_PREFIX must be absolute.\n' >&2; exit 1; }
+BIN_DIR="$PREFIX/bin"
+DENIAL_ZYGONE_PREFIX="${DENIAL_ZYGONE_PREFIX:-$PREFIX/lib/zygone-denial/wm}"
 DENIALD="$DENIAL_ZYGONE_PREFIX/deniald"
 DENIAL_BUNDLE="${DENIAL_FLUTTER_BUNDLE:-$DENIAL_ZYGONE_PREFIX/shell}"
-DENIAL_VERSION_FILE="/usr/share/denial/version"
+DENIAL_VERSION_FILE="$PREFIX/share/denial/version"
 
 usage() {
     cat <<'EOF'
 Usage: denial-zygone [OPTIONS] [-- DENIALD_ARGS...]
 
 Launch Denial compositor on a host Wayland display (Zygone) using --backend winit.
+Desktop services (Settings, Polkit, portals, plugins) are enabled automatically
+when the desktop integration marker (.denial-ui-source.json) is present.
 
 Options:
-  --check       Verify binaries, Flutter bundle, and host WAYLAND_DISPLAY socket.
+  --check       Verify binaries, Flutter bundle, desktop files, and host WAYLAND_DISPLAY socket.
   --version,-V  Print Denial version and exit.
-  --wm-only     Disable polkit agent and run compositor/shell only.
+  --wm-only     Disable desktop services/polkit agent and run compositor/shell only.
   --help,-h     Show this help message.
 
 Environment:
   WAYLAND_DISPLAY         Host Wayland socket (absolute path or under XDG_RUNTIME_DIR).
   DENIAL_SUPER_MODIFIER   Optional Super modifier override passed through to deniald.
   DENIAL_SHELL_PROFILE    Optional shell profile override passed through to deniald.
+  DENIAL_WINIT_DESKTOP    Set by launcher (1 for full desktop, 0 for --wm-only).
   DENIAL_ZYGONE_XWAYLAND  Set to 0 to disable Xwayland (auto-disabled if Xwayland is absent).
 EOF
 }
@@ -51,7 +60,9 @@ ensure_runtime_dir() {
 }
 
 check_layout() {
+    local full="${1:-0}"
     local ok=0
+    local desktop_bin req_file
     if [[ ! -x "$DENIALD" ]]; then
         printf 'denial-zygone: missing executable: %s\n' "$DENIALD" >&2
         ok=1
@@ -71,6 +82,20 @@ check_layout() {
     if [[ ! -d "$DENIAL_BUNDLE/data/flutter_assets" ]]; then
         printf 'denial-zygone: missing Flutter assets directory: %s\n' "$DENIAL_BUNDLE/data/flutter_assets" >&2
         ok=1
+    fi
+    if [[ "$full" == 1 ]]; then
+        for desktop_bin in "$BIN_DIR/denial-settings" "$BIN_DIR/denial-polkit-agent" "$BIN_DIR/denial-portal" "$BIN_DIR/denial-plugins" "$PREFIX/lib/denial/dart-sdk/bin/dart"; do
+            if [[ ! -x "$desktop_bin" ]]; then
+                printf 'denial-zygone: missing executable desktop component: %s\n' "$desktop_bin" >&2
+                ok=1
+            fi
+        done
+        for req_file in "$BIN_DIR/denial-plugins.installation.json" "$PREFIX/lib/denial/plugin-build-kit/kit.json" "$DENIAL_BUNDLE/.denial-ui-source.json"; do
+            if [[ ! -r "$req_file" ]]; then
+                printf 'denial-zygone: missing desktop metadata: %s\n' "$req_file" >&2
+                ok=1
+            fi
+        done
     fi
     return "$ok"
 }
@@ -125,7 +150,12 @@ main() {
         esac
     done
 
-    check_layout
+    local full=0
+    if [[ "$wm_only" == false && -f "$DENIAL_BUNDLE/.denial-ui-source.json" ]]; then
+        full=1
+    fi
+
+    check_layout "$full"
     ensure_runtime_dir
 
     local socket_path=""
@@ -139,7 +169,7 @@ main() {
             printf 'denial-zygone: host Wayland socket is not ready: %s\n' "$socket_path" >&2
             exit 1
         fi
-        printf 'denial-zygone: ok (binary=%s bundle=%s wayland=%s)\n' "$DENIALD" "$DENIAL_BUNDLE" "$socket_path"
+        printf 'denial-zygone: ok (binary=%s bundle=%s wayland=%s desktop=%s)\n' "$DENIALD" "$DENIAL_BUNDLE" "$socket_path" "$full"
         exit 0
     fi
 
@@ -156,6 +186,16 @@ main() {
     export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Denial}"
     export XDG_SESSION_TYPE="wayland"
     export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-Denial}"
+    export DESKTOP_SESSION="${DESKTOP_SESSION:-Denial}"
+    export DENIAL_WINIT_DESKTOP="$full"
+    export DENIAL_COMPOSITOR_BINARY="${DENIAL_COMPOSITOR_BINARY:-$DENIALD}"
+    export DENIAL_CONTROL_TOOL="${DENIAL_CONTROL_TOOL:-$BIN_DIR/denialctl}"
+    export DENIAL_SETTINGS_BINARY="${DENIAL_SETTINGS_BINARY:-$BIN_DIR/denial-settings}"
+    export DENIAL_POLKIT_BINARY="${DENIAL_POLKIT_BINARY:-$BIN_DIR/denial-polkit-agent}"
+    export DENIAL_PLUGINS_BINARY="${DENIAL_PLUGINS_BINARY:-$BIN_DIR/denial-plugins}"
+    export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+    export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME-xdgdesktopportal}"
+    export GDK_BACKEND="${GDK_BACKEND:-wayland}"
     if [[ -n "${DENIAL_SUPER_MODIFIER:-}" ]]; then
         export DENIAL_SUPER_MODIFIER
     fi
@@ -177,7 +217,7 @@ main() {
     fi
 
     if [[ "$has_no_polkit" == false ]]; then
-        if [[ "$wm_only" == true ]] || ! command -v denial-polkit-agent >/dev/null 2>&1; then
+        if [[ "$full" != 1 ]] || ! [[ -x "$DENIAL_POLKIT_BINARY" ]]; then
             cmd+=(--no-polkit-agent)
         fi
     fi
@@ -186,8 +226,12 @@ main() {
         cmd+=("${pass_args[@]}")
     fi
 
-    if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -S "$XDG_RUNTIME_DIR/bus" ]] && command -v dbus-run-session >/dev/null 2>&1; then
-        exec dbus-run-session -- "${cmd[@]}"
+    if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+        if [[ -S "$XDG_RUNTIME_DIR/bus" ]]; then
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+        elif command -v dbus-run-session >/dev/null 2>&1; then
+            exec dbus-run-session -- "${cmd[@]}"
+        fi
     fi
     exec "${cmd[@]}"
 }

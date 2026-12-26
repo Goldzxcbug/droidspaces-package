@@ -530,12 +530,17 @@ zg_desktop_health_lines() {
                 "$mango_bin" "$mmsg_bin" "$cfg"
             ;;
         denial)
-            local denial_bin=false deniald_bin=false shell_ok=false
+            local denial_bin=false deniald_bin=false shell_ok=false desktop_ok=false
             [[ -x "$root/usr/bin/denial-zygone" ]] && denial_bin=true
             [[ -x "$root/usr/lib/zygone-denial/wm/deniald" ]] && deniald_bin=true
             [[ -f "$root/usr/lib/zygone-denial/wm/shell/lib/libapp.so" && -f "$root/usr/lib/zygone-denial/wm/shell/lib/libflutter_engine.so" ]] && shell_ok=true
-            printf 'Denial: /usr/bin/denial-zygone=%s  deniald=%s  flutter-shell=%s\n' \
-                "$denial_bin" "$deniald_bin" "$shell_ok"
+            if [[ -x "$root/usr/bin/denial-settings" && -x "$root/usr/bin/denial-polkit-agent" \
+                && -x "$root/usr/bin/denial-portal" && -x "$root/usr/bin/denial-plugins" \
+                && -x "$root/usr/lib/denial/dart-sdk/bin/dart" ]]; then
+                desktop_ok=true
+            fi
+            printf 'Denial: /usr/bin/denial-zygone=%s  deniald=%s  flutter-shell=%s  desktop-apps=%s\n' \
+                "$denial_bin" "$deniald_bin" "$shell_ok" "$desktop_ok"
             ;;
         kde|kde-mobile)
             local kscreen=false

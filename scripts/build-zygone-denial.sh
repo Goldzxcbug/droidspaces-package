@@ -59,7 +59,8 @@ case "$BUILD_TARGET" in
             libpipewire-0.3-dev libpulse-dev libegl-dev libgles-dev libgbm-dev \
             libdrm-dev libinput-dev libseat-dev libxkbcommon-dev libwayland-dev \
             libudev-dev libpam0g-dev libfontconfig-dev libfreetype-dev libglib2.0-dev \
-            libunwind-dev libffi-dev zlib1g-dev libvulkan-dev xkb-data wayland-protocols
+            libunwind-dev libffi-dev zlib1g-dev libvulkan-dev xkb-data wayland-protocols \
+            polkitd libpolkit-agent-1-0 libpolkit-gobject-1-0
         ;;
     fedora43|fedora44|fedora45)
         dnf install -y --setopt=install_weak_deps=False \
@@ -70,7 +71,7 @@ case "$BUILD_TARGET" in
             libdrm-devel libinput-devel libseat-devel libxkbcommon-devel \
             wayland-devel wayland-protocols-devel systemd-devel pam-devel \
             fontconfig-devel freetype-devel glib2-devel libunwind-devel \
-            libffi-devel zlib-devel vulkan-loader-devel xkeyboard-config
+            libffi-devel zlib-devel vulkan-loader-devel xkeyboard-config polkit
         ;;
     arch)
         pacman -Syu --noconfirm
@@ -80,7 +81,7 @@ case "$BUILD_TARGET" in
             libpipewire libpulse libglvnd mesa libdrm libinput seatd \
             libxkbcommon wayland wayland-protocols systemd-libs pam \
             fontconfig freetype2 glib2 libunwind libffi zlib vulkan-headers \
-            xkeyboard-config
+            xkeyboard-config polkit
         ;;
 esac
 
@@ -161,17 +162,15 @@ WM_PKG="$(find_reuse_pkg wm)"
 DE_PKG="$(find_reuse_pkg de)"
 [[ -n "$ENGINE_PKG" && -f "$ENGINE_PKG" ]] || die "Could not find denial-anland-engine package in $REUSE_ASSET"
 [[ -n "$WM_PKG" && -f "$WM_PKG" ]] || die "Could not find denial WM package in $REUSE_ASSET"
+[[ -n "$DE_PKG" && -f "$DE_PKG" ]] || die "Could not find denial-desktop package in $REUSE_ASSET"
 
 log "Extracting Flutter engine from ${ENGINE_PKG##*/}"
 extract_native_pkg "$ENGINE_PKG" "$REUSE_DIR/engine"
 log "Extracting dart_shell assets from ${WM_PKG##*/}"
 extract_native_pkg "$WM_PKG" "$REUSE_DIR/wm"
-HAS_DESKTOP=false
-if [[ -n "$DE_PKG" && -f "$DE_PKG" ]]; then
-    log "Extracting denial-desktop assets from ${DE_PKG##*/}"
-    extract_native_pkg "$DE_PKG" "$REUSE_DIR/de"
-    HAS_DESKTOP=true
-fi
+log "Extracting denial-desktop assets from ${DE_PKG##*/}"
+extract_native_pkg "$DE_PKG" "$REUSE_DIR/de"
+HAS_DESKTOP=true
 
 clone_repo() {
     local name="$1" url="$2" ref="$3" dest="$4"
@@ -306,12 +305,14 @@ if [[ "$HAS_DESKTOP" == true ]]; then
     fi
     for rel_dir in \
         usr/lib/denial \
+        usr/lib/denial-apps \
         usr/lib/systemd/user \
         usr/share/denial \
         usr/share/xdg-desktop-portal \
         usr/share/dbus-1 \
         usr/share/applications \
         usr/share/icons \
+        usr/share/doc/denial-plugin-manager \
         etc/xdg/xdg-desktop-portal-wlr \
         etc/geoclue; do
         if [[ -d "$REUSE_DIR/de/$rel_dir" ]]; then
@@ -353,6 +354,12 @@ for lic_dir in \
         cp -a "$lic_dir/." "$RUNTIME/usr/share/licenses/$PKG_NAME/"
     fi
 done
+for extra_lic in denial-plugin-manager denial/settings; do
+    if [[ -d "$REUSE_DIR/de/usr/share/licenses/$extra_lic" ]]; then
+        mkdir -p "$RUNTIME/usr/share/licenses/$PKG_NAME/${extra_lic##*/}"
+        cp -a "$REUSE_DIR/de/usr/share/licenses/$extra_lic/." "$RUNTIME/usr/share/licenses/$PKG_NAME/${extra_lic##*/}/"
+    fi
+done
 
 log "Verifying staged ELF binaries and launcher"
 check_elf() {
@@ -372,6 +379,51 @@ check_elf "$WM_ROOT/deniald"
 check_elf "$WM_ROOT/denialctl"
 check_elf "$WM_ROOT/flutter/lib/libflutter_engine.so"
 check_elf "$WM_ROOT/shell/lib/libapp.so"
+
+if [[ "$HAS_DESKTOP" == true ]]; then
+    for desktop_bin in denial-settings denial-polkit-agent denial-portal denial-plugins; do
+        [[ -x "$RUNTIME/usr/bin/$desktop_bin" ]] || die "Missing or non-executable desktop binary: /usr/bin/$desktop_bin"
+        resolved_bin="$(readlink -f "$RUNTIME/usr/bin/$desktop_bin")"
+        [[ -f "$resolved_bin" ]] || die "Broken desktop binary symlink: /usr/bin/$desktop_bin"
+        check_elf "$resolved_bin"
+    done
+    [[ -x "$RUNTIME/usr/lib/denial/dart-sdk/bin/dart" ]] || die "Missing bundled Dart SDK"
+    "$RUNTIME/usr/lib/denial/dart-sdk/bin/dart" --version
+    "$RUNTIME/usr/bin/denial-plugins" --help >/dev/null
+    [[ -r "$RUNTIME/usr/bin/denial-plugins.installation.json" ]] || die "Missing denial-plugins.installation.json"
+    [[ -r "$RUNTIME/usr/lib/denial/plugin-build-kit/kit.json" ]] || die "Missing plugin-build-kit/kit.json"
+    cmp "$RUNTIME/usr/lib/denial/plugin-build-kit/runtime/.denial-ui-source.json" \
+        "$WM_ROOT/shell/.denial-ui-source.json"
+    for req_file in \
+        usr/share/denial/settings/SOURCE_LOCK.json \
+        usr/lib/systemd/user/denial-session.target \
+        usr/lib/systemd/user/denial-polkit-agent.service \
+        usr/lib/systemd/user/denial-portal.service \
+        usr/share/xdg-desktop-portal/portals/denial.portal \
+        usr/share/xdg-desktop-portal/denial-portals.conf \
+        usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service \
+        etc/xdg/xdg-desktop-portal-wlr/Denial \
+        etc/geoclue/conf.d/90-denial.conf \
+        usr/share/applications/org.denialwm.Settings.desktop \
+        usr/share/applications/org.denialwm.Welcome.desktop; do
+        [[ -r "$RUNTIME/$req_file" ]] || die "Missing desktop integration file: /$req_file"
+    done
+fi
+
+python3 - "$RUNTIME" <<'PY_SYMLINKS'
+import os, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+broken = []
+for path_obj in sorted(root.rglob("*")):
+    if not path_obj.is_symlink():
+        continue
+    target = os.readlink(path_obj)
+    resolved = (root / target.lstrip("/")) if target.startswith("/") else (path_obj.parent / target)
+    if not resolved.exists():
+        broken.append(f"{path_obj.relative_to(root)} -> {target}")
+if broken:
+    raise SystemExit("Broken symlinks in staged package:\n  " + "\n  ".join(broken))
+PY_SYMLINKS
 
 "$WM_ROOT/deniald" --help | grep -Fq 'winit' || die "deniald --help does not advertise winit backend"
 REPORTED_VERSION="$("$WM_ROOT/deniald" --version)"
@@ -393,7 +445,7 @@ case "$PKG_FORMAT" in
             [[ "$(head -c 4 "$file")" == $'\x7fELF' ]] || continue
             readelf -d "$file" 2>/dev/null | grep -q '(NEEDED)' || continue
             shlibargs+=("-e$file")
-        done < <(find "$WM_ROOT" "$RUNTIME/usr/bin" -maxdepth 2 -type f -print0)
+        done < <(find "$WM_ROOT" "$RUNTIME/usr/bin" "$RUNTIME/usr/lib/denial-apps" -type f -print0)
 
         cat > "$WORK_DIR/metadata/debian/control" <<EOF
 Source: $PKG_NAME
@@ -409,7 +461,7 @@ EOF
         depends="${depends#shlibs:Depends=}"
         [[ -n "$depends" ]] || die "Empty deb runtime dependencies"
 
-        extra_deps="bash, coreutils, util-linux, procps, dbus, libfontconfig1, libpulse0, xkb-data, libegl-mesa0, libgl1-mesa-dri"
+        extra_deps="bash, coreutils, util-linux, procps, binutils, dbus, libfontconfig1, libpulse0, xkb-data, libegl-mesa0, libgl1-mesa-dri, xwayland"
         if [[ "$HAS_DESKTOP" == true ]]; then
             extra_deps+=", git, unzip, xz-utils, zlib1g, xdg-utils, zenity, polkitd, libvulkan1, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-desktop-portal-wlr"
         fi
@@ -422,7 +474,6 @@ Priority: optional
 Maintainer: Droidspaces <build@localhost>
 Conflicts: denial, denial-desktop, denial-anland-engine, denial-flutter-engine, denial-plugin-manager
 Depends: $depends, $extra_deps
-Recommends: xwayland
 Description: Denial Wayland compositor and Flutter desktop shell for Zygone
  Compiled with --features winit for nested Wayland presentation under Zygone.
  Installed under $PREFIX without replacing system Xwayland.
@@ -473,7 +524,7 @@ output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
         SONAMES="$(find "$RUNTIME/usr/lib" -type f -name '*.so*' -exec readelf -d {} \; 2>/dev/null \
             | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p' | sort -u | sed 's/[.]/\\./g' | paste -sd '|')"
-        rpm_requires="bash, coreutils, util-linux, procps-ng, dbus, fontconfig, pulseaudio-libs, xkeyboard-config"
+        rpm_requires="bash, coreutils, util-linux, procps-ng, binutils, dbus, fontconfig, pulseaudio-libs, xkeyboard-config, xorg-x11-server-Xwayland"
         if [[ "$HAS_DESKTOP" == true ]]; then
             rpm_requires+=", git-core, unzip, xz, zlib, xdg-utils, zenity, polkit, vulkan-loader, xdg-desktop-portal, xdg-desktop-portal-gtk, xdg-desktop-portal-wlr"
         fi
@@ -494,7 +545,6 @@ Source1: files.list
 ExclusiveArch: aarch64
 Conflicts: denial, denial-desktop, denial-anland-engine
 Requires: $rpm_requires
-Recommends: xorg-x11-server-Xwayland
 EOF
         if [[ -n "$SONAMES" ]]; then
             printf '%%global __requires_exclude ^(%s)(\\(.*\\))?$\n' "$SONAMES" >> "$SPEC"
@@ -524,9 +574,9 @@ EOF
         rm -rf -- "$ARCH_STAGE"
         mkdir -p "$ARCH_STAGE"
         tar -cJf "$ARCH_STAGE/runtime.tar.xz" -C "$RUNTIME" .
-        arch_deps="glibc gcc-libs fontconfig libglvnd mesa libdrm libinput seatd libxkbcommon xkeyboard-config wayland systemd-libs libpipewire libpulse pam dbus bash coreutils util-linux procps-ng"
+        arch_deps="glibc gcc-libs fontconfig freetype2 glib2 libglvnd mesa libdrm libinput seatd libxkbcommon xkeyboard-config wayland systemd-libs libpipewire libpulse pam dbus bash coreutils util-linux procps-ng binutils xorg-xwayland"
         if [[ "$HAS_DESKTOP" == true ]]; then
-            arch_deps+=" polkit git unzip xz zlib xdg-utils zenity xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr vulkan-icd-loader"
+            arch_deps+=" polkit git unzip xz zlib xdg-utils zenity xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr vulkan-icd-loader vulkan-driver"
         fi
         backup_entries=()
         if [[ -f "$RUNTIME/etc/xdg/xdg-desktop-portal-wlr/Denial" ]]; then
@@ -544,7 +594,6 @@ arch=(aarch64)
 url='https://github.com/denialwm/denial'
 license=(GPL-3.0-or-later BSD-3-Clause Apache-2.0)
 depends=($arch_deps)
-optdepends=('xorg-xwayland: X11 applications')
 conflicts=(denial denial-desktop denial-anland-engine denial-anland-wm denial-anland-de)
 backup=(${backup_entries[*]:-})
 options=(!strip !debug !lto)
