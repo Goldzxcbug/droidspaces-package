@@ -43,6 +43,6 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-wine-core.yml
     with:
-      build_target: ${{ inputs.build_target }}
-      hangover_ref: ${{ inputs.hangover_ref }}
-      hangover_repo: ${{ inputs.hangover_repo }}
+      build_target: ${{ inputs.build_target || 'all' }}
+      hangover_ref: ${{ inputs.hangover_ref || 'dev' }}
+      hangover_repo: ${{ inputs.hangover_repo || 'https://github.com/Goldzxcbug/hangover.git' }}

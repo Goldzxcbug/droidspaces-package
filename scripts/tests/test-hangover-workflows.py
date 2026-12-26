@@ -160,6 +160,13 @@ check(
     == {"build_target", "hangover_ref", "hangover_repo"},
     "test workflow must only pass build inputs to read-only core",
 )
+test_text = TEST.read_text()
+check(
+    "inputs.build_target || 'all'" in test_text
+    and "inputs.hangover_ref || 'dev'" in test_text
+    and "https://github.com/Goldzxcbug/hangover.git" in test_text,
+    "test workflow push trigger must provide defaults when inputs are empty",
+)
 check(
     "secrets" not in test_call,
     "test workflow must not receive publish secrets",
