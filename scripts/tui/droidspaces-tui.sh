@@ -867,6 +867,7 @@ installer_names() {
         niri) printf '%s\n%s\n' "install-anland-niri.sh" "install-anland-niri" ;;
         hyprland|mango|denial) printf '%s\n%s\n' "install-anland-$1.sh" "install-anland-$1" ;;
         anland-next) printf '%s\n%s\n' "install-anland-next.sh" "install-anland-next" ;;
+        zygone-compositor) printf '%s\n%s\n' "install-zygone-compositor.sh" "install-zygone-compositor" ;;
         *) return 1 ;;
     esac
 }
@@ -2006,6 +2007,131 @@ run_component_uninstall() {
     pause_menu
 }
 
+zygone_compositor_prebuilt_supported() {
+    local compositor="$1"
+    is_arm64 || return 1
+    case "$compositor:$SYSTEM_ID:$SYSTEM_VERSION" in
+        niri:debian:13*|niri:ubuntu:26.04*) return 0 ;;
+        hyprland:fedora:43*|hyprland:fedora:44*|hyprland:fedora:45*) return 0 ;;
+        mango:debian:13*|mango:ubuntu:26.04*|mango:fedora:43*|mango:fedora:44*|mango:fedora:45*|mango:arch:*|mango:archarm:*|mango:archlinux:*) return 0 ;;
+        denial:debian:13*|denial:ubuntu:26.04*|denial:fedora:43*|denial:fedora:44*|denial:fedora:45*|denial:arch:*|denial:archarm:*|denial:archlinux:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+zygone_compositor_status_display() {
+    local compositor="$1" pkg="zygone-$1" version=""
+    if ! zygone_compositor_prebuilt_supported "$compositor"; then
+        case "$compositor:$SYSTEM_ID" in
+            niri:fedora|niri:arch|niri:archarm|niri:archlinux|hyprland:debian|hyprland:ubuntu|hyprland:arch|hyprland:archarm|hyprland:archlinux)
+                printf '%b%s%b' "$COLOR_DIM" "$(msg '由发行版官方源提供' 'provided by official repos')" "$COLOR_RESET"
+                return
+                ;;
+            *)
+                printf '%b%s%b' "$COLOR_DIM" "$(msg '不支持' 'unsupported')" "$COLOR_RESET"
+                return
+                ;;
+        esac
+    fi
+    if version="$(stored_component_version "$pkg" 2>/dev/null)" || \
+       version="$(installed_package_version "$pkg" 2>/dev/null)"; then
+        printf '%b%s (%s)%b' "$COLOR_GREEN" "$(msg '已安装' 'installed')" "$version" "$COLOR_RESET"
+    else
+        printf '%b%s%b' "$COLOR_DIM" "$(msg '未安装' 'not installed')" "$COLOR_RESET"
+    fi
+}
+
+run_zygone_compositor_action() {
+    local compositor="$1" action="$2" label="$3" installer status
+    local -a args=("$compositor")
+
+    clear_screen
+    draw_header
+    printf '\n%b%s%b\n\n' "$COLOR_BOLD" "$label" "$COLOR_RESET"
+    if ! zygone_compositor_prebuilt_supported "$compositor"; then
+        printf '%b%s%b\n' "$COLOR_YELLOW" \
+            "$(msg '当前系统不在该 Zygone 预编译合成器的目标范围内（请使用官方源或检查系统版本）。' \
+                'This system does not use the prebuilt Zygone package for this compositor (use official repos or check distro version).')" \
+            "$COLOR_RESET"
+        pause_menu
+        return
+    fi
+    if ! installer="$(resolve_installer zygone-compositor)"; then
+        printf '%b%s%b\n' "$COLOR_RED" \
+            "$(msg '找不到 install-zygone-compositor 脚本，请先更新 TUI。' 'install-zygone-compositor was not found; update the TUI first.')" \
+            "$COLOR_RESET"
+        pause_menu
+        return
+    fi
+    if [[ "$action" == uninstall ]]; then
+        args+=(--uninstall)
+    else
+        case "$DOWNLOAD_SOURCE" in
+            1) args+=(--1) ;;
+            2) args+=(--2) ;;
+            3) args+=(--3) ;;
+        esac
+    fi
+    printf '%s: %s\n' "$(msg '安装器' 'Installer')" "$installer"
+    printf '%s: %s\n\n' "$(msg '下载源' 'Source')" "$(source_label)"
+    confirm_run "$label" || return
+    printf '\n'
+    COMPONENT_REFRESH_REQUIRED=true
+    if "$installer" "${args[@]}"; then
+        status=0
+    else
+        status=$?
+    fi
+    printf '\n'
+    if ((status == 0)); then
+        printf '%b%s%b\n' "$COLOR_GREEN" "$(msg "$label 已完成。" "$label completed.")" "$COLOR_RESET"
+    else
+        printf '%b%s%b\n' "$COLOR_RED" "$(msg "$label 失败，退出码：$status。" "$label failed with exit code $status.")" "$COLOR_RESET"
+    fi
+    pause_menu
+}
+
+zygone_compositor_menu() {
+    local choice sub_choice
+    while :; do
+        clear_screen
+        draw_header "$(msg 'Zygone 原版合成器' 'Zygone compositors')"
+        ui_blank
+        ui_group "$(msg 'Zygone 预编译合成器（不替换系统 Xwayland）' 'Zygone prebuilt compositors (stock Xwayland preserved)')"
+        ui_status_row 1 'Zygone Niri (Ubuntu 26.04 / Debian 13)' "$(zygone_compositor_status_display niri)"
+        ui_status_row 2 'Zygone Hyprland (Fedora 43/44/45)' "$(zygone_compositor_status_display hyprland)"
+        ui_status_row 3 'Zygone Mango (全 6 发行版 / All 6 distros)' "$(zygone_compositor_status_display mango)"
+        ui_status_row 4 'Zygone Denial (全 6 发行版 / All 6 distros)' "$(zygone_compositor_status_display denial)"
+        ui_blank
+        ui_footer 0 "$(msg '返回' 'Back')"
+        printf '  %b›%b %s: ' "$COLOR_CYAN" "$COLOR_RESET" "$(msg '请选择' 'Select')"
+        IFS= read -r choice || return
+        local selected="" selected_label=""
+        case "${choice,,}" in
+            1) selected="niri"; selected_label="Zygone Niri" ;;
+            2) selected="hyprland"; selected_label="Zygone Hyprland" ;;
+            3) selected="mango"; selected_label="Zygone Mango" ;;
+            4) selected="denial"; selected_label="Zygone Denial" ;;
+            0|q) return ;;
+            *) continue ;;
+        esac
+        clear_screen
+        draw_header "$selected_label"
+        ui_blank
+        ui_key_value "$(msg '状态' 'Status')" "$(zygone_compositor_status_display "$selected")"
+        ui_blank
+        ui_action 1 "$(msg "更新/安装 $selected_label" "Update/install $selected_label")"
+        ui_action 2 "$(msg "卸载 $selected_label" "Uninstall $selected_label")" '' "$COLOR_RED"
+        ui_footer 0 "$(msg '返回' 'Back')"
+        printf '  %b›%b %s: ' "$COLOR_CYAN" "$COLOR_RESET" "$(msg '请选择' 'Select')"
+        IFS= read -r sub_choice || continue
+        case "${sub_choice,,}" in
+            1) run_zygone_compositor_action "$selected" install "$(msg "安装/更新 $selected_label" "Install/update $selected_label")" ;;
+            2) run_zygone_compositor_action "$selected" uninstall "$(msg "卸载 $selected_label" "Uninstall $selected_label")" ;;
+        esac
+    done
+}
+
 desktop_component_selection_menu() {
     local choice read_status
     begin_dynamic_menu
@@ -2013,10 +2139,11 @@ desktop_component_selection_menu() {
         poll_component_version_checks
         if [[ "$DYNAMIC_MENU_DRAWN" == false || "$COMPONENT_STATUS_CHANGED" == true ]] || \
             ! dynamic_ui_supported; then
+            detect_zygone_bridge
             draw_dynamic_menu_frame
-            draw_header
-            printf '\n%b%s%b\n\n' "$COLOR_BOLD" \
-                "$(msg '选择桌面组件' 'Select desktop component')" "$COLOR_RESET"
+            draw_header "$(msg '桌面组件与会话' 'Desktop components & sessions')"
+            ui_blank
+            ui_group "$(msg 'Anland 桌面组件（含 patched Xwayland）' 'Anland desktop components (patched Xwayland)')"
             print_component_status "1" "Anland KDE (KWin/Xwayland)" "kde"
             print_component_status "2" "Anland GNOME (Mutter/Xwayland)" "gnome"
             print_component_status "3" "Anland Niri (Niri/Xwayland)" "niri"
@@ -2024,7 +2151,12 @@ desktop_component_selection_menu() {
             print_component_status "5" "Anland Hyprland" "hyprland"
             print_component_status "6" "Anland Mango" "mango"
             print_component_status "7" "Anland Denial" "denial"
-            printf '  %b[0]%b %s\n\n' "$COLOR_CYAN" "$COLOR_RESET" "$(msg '返回' 'Back')"
+            ui_blank
+            ui_group "$(msg 'Zygone 桌面与原版合成器' 'Zygone desktop & vanilla compositors')"
+            ui_status_row "8" "$(msg 'Zygone 控制与双模式切换' 'Zygone control & backend switch')" "$(zygone_status_display)"
+            ui_action "9" "$(msg 'Zygone 原版合成器预编译包' 'Zygone prebuilt compositors')" 'Niri / Hyprland / Mango / Denial'
+            ui_blank
+            ui_footer 0 "$(msg '返回' 'Back')"
         fi
         draw_dynamic_menu_prompt
         read_dynamic_menu_choice
@@ -2064,6 +2196,17 @@ desktop_component_selection_menu() {
                     6) component_menu mango "Anland Mango" ;;
                     7) component_menu denial "Anland Denial" ;;
                 esac
+                return
+                ;;
+            8)
+                restore_dynamic_menu_echo
+                zygone_helper || pause_menu
+                COMPONENT_REFRESH_REQUIRED=true
+                return
+                ;;
+            9)
+                restore_dynamic_menu_echo
+                zygone_compositor_menu
                 return
                 ;;
             0|q)
@@ -2278,7 +2421,7 @@ draw_main_menu_content() {
     elif [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
         print_component_status 2 "$DESKTOP_COMPONENT_LABEL" "$DESKTOP_COMPONENT"
     else
-        ui_status_row 2 "$(msg 'Anland 桌面/会话' 'Anland desktop/session')" "$(desktop_selection_status_display)"
+        ui_status_row 2 "$(msg '桌面组件与会话' 'Desktop components & sessions')" "$(desktop_selection_status_display)"
     fi
     ui_blank
     ui_group "$(msg 'Windows 应用' 'Windows apps')"
@@ -3038,17 +3181,17 @@ show_about() {
         '此工具统一调用仓库内的独立安装器；下载、校验、安装和软件包管理仍由各安装器负责。' \
         'This tool dispatches the standalone installers. Each installer owns download, verification, installation, and package management.')"
     printf '\n%s\n' "$(msg \
-        'Anland KDE、GNOME、Niri、Hyprland、Mango、Denial 和 Next session 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM，均要求 ARM64 架构。' \
-        'Anland KDE, GNOME, Niri, Hyprland, Mango, Denial, and Next session support Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM on ARM64.')"
+        'Wayland 桌面组件（Anland：KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session；Zygone 原版预编译包：Niri [Debian 13/Ubuntu 26.04]、Hyprland [Fedora 43/44/45]、Mango [全 6 发行版]）均要求 ARM64 架构。' \
+        'Wayland desktop components (Anland: KDE / GNOME / Niri / Hyprland / Mango / Denial / Next session; Zygone prebuilt compositors: Niri [Debian 13/Ubuntu 26.04], Hyprland [Fedora 43/44/45], Mango [all 6 distros]) require ARM64.')"
     printf '\n%s\n' "$(msg \
-        'Mission Center（容器与移动端 SoC 硬件适配版）支持 Ubuntu 26.04、Fedora 44/45 与 Arch Linux ARM（ARM64）。' \
-        'Mission Center (container & mobile SoC edition) supports Ubuntu 26.04, Fedora 44/45, and Arch Linux ARM on ARM64.')"
+        'Mission Center（容器与移动端 SoC 硬件适配版）支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 与 Arch Linux ARM（ARM64）。' \
+        'Mission Center (container & mobile SoC edition) supports Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux ARM on ARM64.')"
     printf '\n%s\n' "$(msg \
-        '桌面更新项根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Zygone 后端进入 Zygone 实时控制与体检工具，Anland 后端进入对应组件维护。' \
-        'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: Zygone backend opens Zygone live control & diagnostics, while Anland backend manages Anland packages.')"
+        '桌面入口根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Zygone 后端进入 Zygone 实时控制与体检工具，Anland 后端进入对应组件维护；未配置桌面时可统一选择 Anland 或 Zygone 组件。' \
+        'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: Zygone backend opens Zygone live control & diagnostics, Anland backend manages Anland packages, and unconfigured profiles open the unified Anland/Zygone selector.')"
     printf '\n%s\n' "$(msg \
-        'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE/KDE mobile/GNOME 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45、Arch Linux ARM；Niri 支持 Fedora 43/44/45 与 Arch Linux ARM；Hyprland 支持 Arch Linux ARM。' \
-        'Zygone and Anland ↔ Zygone switching support (ARM64): KDE/KDE mobile/GNOME on Debian 13, Ubuntu 26.04, Fedora 43/44/45, Arch Linux ARM; Niri on Fedora 43/44/45 and Arch Linux ARM; Hyprland on Arch Linux ARM.')"
+        'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE、KDE mobile、GNOME、Niri、Hyprland、Mango 均完整支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM。' \
+        'Zygone and Anland ↔ Zygone switching support (ARM64): KDE, KDE mobile, GNOME, Niri, Hyprland, and Mango are all supported across Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM.')"
     printf '\n%s\n' "$(msg "构建来源记录：$source_record" "Build source record: $source_record")"
     printf '%s\n' "$(msg '后续更新记录：/var/lib/droidspaces-tui/operations/installed-tui.tsv' 'Installed update record: /var/lib/droidspaces-tui/operations/installed-tui.tsv')"
     pause_menu

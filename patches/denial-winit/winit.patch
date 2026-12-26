@@ -1,0 +1,673 @@
+--- a/compositor/Cargo.toml
++++ b/compositor/Cargo.toml
+@@ -32,6 +32,7 @@
+ external-output = ["flutter"]
+ anland = ["external-output", "anland-runtime-v2"]
+ anland-runtime-v2 = []
++winit = ["external-output", "dep:winit", "smithay/backend_winit"]
+ flutter = [
+     "kms",
+     "dep:denial-authentication",
+--- a/compositor/src/bin/deniald/flutter_launcher.rs
++++ b/compositor/src/bin/deniald/flutter_launcher.rs
+@@ -34,6 +34,7 @@
+                 .iter()
+                 .map(ScanoutBuffer::overlay_dmabuf)
+                 .collect(),
++            gl_texture_slots: 0,
+         })
+         .collect()
+ }
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session/tests.rs
+@@ -26,6 +26,7 @@
+             color: None,
+             dmabufs: buffers.iter().map(|buffer| (buffer, None)).collect(),
+             overlays: buffers.iter().map(|_| None).collect(),
++            gl_texture_slots: 0,
+         }],
+         PixelSize::new(1920, 1080),
+         false,
+@@ -88,6 +89,7 @@
+         color: None,
+         dmabufs: vec![(&scanout, render)],
+         overlays: vec![None],
++        gl_texture_slots: 0,
+     };
+     let config =
+         |pool| PreparedRendererConfiguration::new(&[pool], PixelSize::new(1920, 1080), true);
+--- a/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/engine_session.rs
+@@ -28,6 +28,7 @@
+     dmabufs: Vec<(Dmabuf, Option<Dmabuf>)>,
+     overlays: Vec<Option<Dmabuf>>,
+     transfer_ids: Vec<usize>,
++    gl_texture_slots: usize,
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -71,6 +72,7 @@
+                         .iter()
+                         .map(|overlay| overlay.map(Clone::clone))
+                         .collect(),
++                    gl_texture_slots: pool.gl_texture_slots,
+                 })
+                 .collect(),
+             desktop_size,
+--- a/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/output_runtime.rs
+@@ -13,6 +13,16 @@
+         atlas: &AtlasPlan,
+         transition: OutputGeometryTransition,
+     ) -> Result<(), Box<dyn Error>> {
++        self.reconfigure_output_geometry_inner(snapshot, atlas, transition, false)
++    }
++
++    fn reconfigure_output_geometry_inner(
++        &mut self,
++        snapshot: &TopologySnapshot,
++        atlas: &AtlasPlan,
++        transition: OutputGeometryTransition,
++        allow_target_replacement: bool,
++    ) -> Result<(), Box<dyn Error>> {
+         let plans = atlas
+             .render_outputs(snapshot)
+             .ok_or("Flutter render outputs do not match the updated topology")?;
+@@ -39,21 +49,31 @@
+                 .find(|output| output.id == plan.output_id)
+                 .ok_or("updated Flutter output is absent from its topology")?;
+             if resident.render_view_id != plan.render_view_id
+-                || resident.target_size != plan.target_size
++                || (!allow_target_replacement && resident.target_size != plan.target_size)
+             {
+                 return Err("updated topology changed a resident physical render target".into());
+             }
++            let configuration_generation = if allow_target_replacement {
++                plan.configuration_generation
++            } else {
++                resident.configuration_generation
++            };
++            let target_size = if allow_target_replacement {
++                plan.target_size
++            } else {
++                resident.target_size
++            };
+             ffi_outputs.push(RenderOutput {
+                 render_view_id: plan.render_view_id.get(),
+                 // Pool identity is structural. A logical projection update
+                 // must continue to match frames to the resident pool.
+-                configuration_generation: resident.configuration_generation,
++                configuration_generation,
+                 source_physical_x: f64::from(plan.source_rect.x),
+                 source_physical_y: f64::from(plan.source_rect.y),
+                 source_physical_width: f64::from(plan.source_rect.width),
+                 source_physical_height: f64::from(plan.source_rect.height),
+-                target_width: plan.target_size.width as usize,
+-                target_height: plan.target_size.height as usize,
++                target_width: target_size.width as usize,
++                target_height: target_size.height as usize,
+                 scale_120: plan.scale_120,
+                 source_to_target_transform: RenderOutputTransform {
+                     scale_x: plan.source_to_target_transform.scale_x,
+@@ -67,8 +87,8 @@
+             runtime_outputs.push(RuntimeRenderOutput {
+                 output_id: plan.output_id,
+                 render_view_id: plan.render_view_id,
+-                configuration_generation: resident.configuration_generation,
+-                target_size: resident.target_size,
++                configuration_generation,
++                target_size,
+                 transform: snapshot_output.transform,
+                 logical_x: atlas_output.logical_rect.x - atlas.logical_origin.0,
+                 logical_y: atlas_output.logical_rect.y - atlas.logical_origin.1,
+@@ -314,13 +334,45 @@
+     }
+ 
+     #[cfg(feature = "external-output")]
++    pub(crate) fn external_target_texture(&self, output: OutputId, index: usize) -> Option<u32> {
++        self.handler.external_target_texture(output, index)
++    }
++
++    #[cfg(feature = "external-output")]
++    pub(crate) fn begin_external_gl_pool_replacement(
++        &self,
++        pool: ExternalPoolDescriptor,
++        slot_count: usize,
++    ) -> Result<
++        std::sync::mpsc::Receiver<denial_flutter_engine::RenderOperationResult>,
++        Box<dyn Error>,
++    > {
++        let handler = Arc::clone(&self.handler);
++        self.host().post_render_operation(move || {
++            handler.replace_external_gl_pool_on_render_thread(
++                pool.output,
++                pool.view,
++                pool.configuration,
++                pool.size,
++                pool.generation,
++                slot_count,
++            )
++        })
++    }
++
++    #[cfg(feature = "external-output")]
+     pub(crate) fn finish_external_pool_replacement(
+         &mut self,
+         snapshot: &TopologySnapshot,
+         atlas: &AtlasPlan,
+         refresh: u32,
+     ) -> Result<(), Box<dyn Error>> {
+-        self.reconfigure_output_geometry(snapshot, atlas, OutputGeometryTransition::Immediate)?;
++        self.reconfigure_output_geometry_inner(
++            snapshot,
++            atlas,
++            OutputGeometryTransition::Immediate,
++            true,
++        )?;
+         self.update_external_refresh(refresh, atlas.pixel_size)
+     }
+ 
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler/open_gl.rs
+@@ -901,10 +901,10 @@
+     }
+ 
+     fn present_view(&self, view: PresentView<'_>) -> bool {
+-        let Some(target) = self.target_info.iter().find(|target| {
+-            target.render_view_id.get() == view.view_id
+-                && target.render_framebuffer == view.backing_store.framebuffer
+-        }) else {
++        let Some(target) = self
++            .target_info(view.backing_store.framebuffer)
++            .filter(|target| target.render_view_id.get() == view.view_id)
++        else {
+             error!(
+                 view_id = view.view_id,
+                 framebuffer = view.backing_store.framebuffer,
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler.rs
+@@ -640,6 +640,132 @@
+ 
+             let target_start = targets.len();
+             let mut transparent = true;
++            if pool.dmabufs.is_empty() && pool.gl_texture_slots > 0 {
++                for buffer_index in 0..pool.gl_texture_slots {
++                    let mut target = GlTarget {
++                        output_id: pool.output_id,
++                        render_view_id: pool.render_view_id,
++                        configuration_generation: pool.configuration_generation,
++                        size: pool.size,
++                        buffer_index,
++                        gl_backed: true,
++                        scanout_image: 0,
++                        render_image: 0,
++                        scanout_texture: 0,
++                        scanout_framebuffer: 0,
++                        render_texture: 0,
++                        render_framebuffer: 0,
++                        gl_format: gl::RGBA8,
++                        gamut: pool.color.map(|color| color.matrix),
++                        pq_white: pool.color.map_or(0.0, |color| color.pq_white),
++                        copied: None,
++                    };
++                    let alloc_error;
++                    // SAFETY: a compatible GLES context is current and all output
++                    // pointers reference live local integers.
++                    unsafe {
++                        let _ = (gl.get_error)();
++                        (gl.gen_textures)(1, &mut target.scanout_texture);
++                        (gl.bind_texture)(gl::TEXTURE_2D, target.scanout_texture);
++                        (gl.tex_parameter_i)(
++                            gl::TEXTURE_2D,
++                            gl::TEXTURE_MIN_FILTER,
++                            gl::NEAREST as i32,
++                        );
++                        (gl.tex_parameter_i)(
++                            gl::TEXTURE_2D,
++                            gl::TEXTURE_MAG_FILTER,
++                            gl::NEAREST as i32,
++                        );
++                        (gl.tex_parameter_i)(
++                            gl::TEXTURE_2D,
++                            gl::TEXTURE_WRAP_S,
++                            gl::CLAMP_TO_EDGE as i32,
++                        );
++                        (gl.tex_parameter_i)(
++                            gl::TEXTURE_2D,
++                            gl::TEXTURE_WRAP_T,
++                            gl::CLAMP_TO_EDGE as i32,
++                        );
++                        (gl.tex_image_2d)(
++                            gl::TEXTURE_2D,
++                            0,
++                            gl::RGBA8 as i32,
++                            width,
++                            height,
++                            0,
++                            gl::RGBA,
++                            gl::UNSIGNED_BYTE,
++                            ptr::null(),
++                        );
++                        alloc_error = (gl.get_error)();
++                        (gl.gen_framebuffers)(1, &mut target.scanout_framebuffer);
++                        (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.scanout_framebuffer);
++                        (gl.framebuffer_texture_2d)(
++                            gl::FRAMEBUFFER,
++                            gl::COLOR_ATTACHMENT0,
++                            gl::TEXTURE_2D,
++                            target.scanout_texture,
++                            0,
++                        );
++                        if depth_stencil != 0 {
++                            (gl.framebuffer_renderbuffer)(
++                                gl::FRAMEBUFFER,
++                                gl::DEPTH_STENCIL_ATTACHMENT,
++                                gl::RENDERBUFFER,
++                                depth_stencil,
++                            );
++                        }
++                    }
++                    let mut actual_samples = 0;
++                    let mut actual_stencil_bits = 0;
++                    // SAFETY: the same compatible GLES context remains current, the
++                    // newly created framebuffer is still bound, and the output
++                    // pointers reference live local integers.
++                    let (framebuffer_status, attachment_error) = unsafe {
++                        let attachment_error = (gl.get_error)();
++                        let status = (gl.check_framebuffer_status)(gl::FRAMEBUFFER);
++                        (gl.get_integer_v)(gl::SAMPLES, &mut actual_samples);
++                        (gl.get_integer_v)(gl::STENCIL_BITS, &mut actual_stencil_bits);
++                        (status, attachment_error)
++                    };
++                    if target.scanout_texture == 0
++                        || target.scanout_framebuffer == 0
++                        || alloc_error != gl::NO_ERROR
++                        || attachment_error != gl::NO_ERROR
++                        || framebuffer_status != gl::FRAMEBUFFER_COMPLETE
++                        || actual_samples > 1
++                        || (needs_gles_stencil && actual_stencil_bits < 8)
++                    {
++                        warn!(
++                            output = ?pool.output_id,
++                            buffer_index,
++                            width,
++                            height,
++                            alloc_error = format_args!("{alloc_error:#x}"),
++                            attachment_error = format_args!("{attachment_error:#x}"),
++                            texture = target.scanout_texture,
++                            framebuffer = target.scanout_framebuffer,
++                            status = framebuffer_status,
++                            actual_samples,
++                            actual_stencil_bits,
++                            "Flutter GL texture output FBO creation failed"
++                        );
++                        let mut failed = vec![target];
++                        destroy_targets(gl, &display, &mut failed);
++                        destroy_targets(gl, &display, &mut targets);
++                        destroy_depth_stencils(gl, &mut depth_stencils);
++                        return Err(format!(
++                            "Flutter GL output {:?} buffer {buffer_index} ({width}x{height}) framebuffer failed: status={framebuffer_status:#x}, alloc_error={alloc_error:#x}, attachment_error={attachment_error:#x}",
++                            pool.output_id,
++                        )
++                        .into());
++                    }
++                    target.render_framebuffer = target.scanout_framebuffer;
++                    transparent = false;
++                    targets.push(target);
++                }
++            }
+             for (buffer_index, (scanout_dmabuf, render_dmabuf)) in pool.dmabufs.iter().enumerate() {
+                 let scanout_format = AllocatorBuffer::format(*scanout_dmabuf);
+                 // Gamut-corrected outputs render off-screen even when the
+@@ -1139,6 +1265,7 @@
+                     .enumerate()
+                     .map(|(index, b)| (b, scenes.get(index)))
+                     .collect(),
++                gl_texture_slots: 0,
+             }],
+             gl,
+             None,
+@@ -1158,6 +1285,115 @@
+         let mut owner = lock(&self.broker);
+         if !owner.external_pool_retired() {
+             destroy_targets(gl, &self.display, &mut targets);
++            destroy_depth_stencils(gl, &mut depth_stencils);
++            destroy_shader_blit(gl, &mut shader_blit);
++            return if context.clear_current() {
++                Busy
++            } else {
++                Uncertain
++            };
++        }
++        mem::swap(&mut *lock(&self.targets), &mut targets);
++        debug_assert!(transfers.is_empty());
++        mem::swap(&mut *lock(&self.depth_stencils), &mut depth_stencils);
++        mem::swap(&mut *lock(&self.shader_blit), &mut shader_blit);
++        *owner = broker;
++        drop(owner);
++        if let Some(timing) = &self.gpu_timing {
++            lock(timing).clear();
++        }
++        destroy_targets(gl, &self.display, &mut targets);
++        destroy_depth_stencils(gl, &mut depth_stencils);
++        destroy_shader_blit(gl, &mut shader_blit);
++        if context.clear_current() {
++            Completed
++        } else {
++            Uncertain
++        }
++    }
++
++    #[cfg(feature = "external-output")]
++    pub(in crate::flutter_runtime) fn external_target_texture(
++        &self,
++        output: OutputId,
++        index: usize,
++    ) -> Option<u32> {
++        lock(&self.targets)
++            .iter()
++            .find(|target| target.output_id == output && target.buffer_index == index)
++            .map(|target| target.scanout_texture)
++            .filter(|&texture| texture != 0)
++    }
++
++    #[cfg(feature = "external-output")]
++    pub(in crate::flutter_runtime) fn replace_external_gl_pool_on_render_thread(
++        &self,
++        output: OutputId,
++        view: RenderViewId,
++        configuration: u64,
++        size: PixelSize,
++        generation: u64,
++        slot_count: usize,
++    ) -> denial_flutter_engine::RenderOperationResult {
++        use denial_flutter_engine::RenderOperationResult::{Busy, Completed, Rejected, Uncertain};
++        if self.shutdown_started.load(Ordering::Acquire) {
++            return Uncertain;
++        }
++        if !(1..=8).contains(&slot_count) {
++            return Rejected;
++        }
++        if !lock(&self.broker).external_pool_retired()
++            || self.backing_store_borrows.load(Ordering::Acquire) != 0
++            || !lock(&self.ready_frames).is_empty()
++            || lock(&self.pending_output_presentation).is_some()
++            || !lock(&self.raster_sampled_buffers).is_empty()
++            || lock(&self.sampled_buffer_release_fence).is_some()
++        {
++            return Busy;
++        }
++        let Some(gl) = self.loaded_gl() else {
++            return Uncertain;
++        };
++        let mut context = lock(&self.render_context);
++        if !context.make_current() {
++            return Uncertain;
++        }
++        // SAFETY: this operation runs on the serial raster runner behind all
++        // previous render tasks, with public/sample/release ownership drained.
++        unsafe { (gl.finish)() };
++        let imported = Self::import_output_targets(
++            context.context.get().expect("current render context"),
++            [OutputRenderTargetPool {
++                output_id: output,
++                render_view_id: view,
++                configuration_generation: configuration,
++                size,
++                color: None,
++                selection: PoolSelection::External {
++                    generation,
++                    selected: None,
++                },
++                overlays: Vec::new(),
++                transfers: Vec::new(),
++                dmabufs: Vec::new(),
++                gl_texture_slots: slot_count,
++            }],
++            gl,
++            None,
++            &mut HashMap::default(),
++            false,
++        );
++        let Ok((mut targets, mut depth_stencils, transfers, mut shader_blit, broker)) = imported
++        else {
++            return if context.clear_current() {
++                Rejected
++            } else {
++                Uncertain
++            };
++        };
++        let mut owner = lock(&self.broker);
++        if !owner.external_pool_retired() {
++            destroy_targets(gl, &self.display, &mut targets);
+             destroy_depth_stencils(gl, &mut depth_stencils);
+             destroy_shader_blit(gl, &mut shader_blit);
+             return if context.clear_current() {
+--- a/compositor/src/bin/deniald/flutter_runtime.rs
++++ b/compositor/src/bin/deniald/flutter_runtime.rs
+@@ -214,6 +214,9 @@
+     /// None preserves direct same-device rendering. Source slots and final
+     /// scanout slots share an index, but have distinct storage and completion.
+     pub transfers: Vec<Option<Arc<crate::gpu_transfer::TransferTarget>>>,
++    /// Pure GLES `GL_RGBA8` texture FBO slots to allocate when `dmabufs` is
++    /// empty (used by nested backends such as Winit without DMA-BUF swapchains).
++    pub gl_texture_slots: usize,
+ }
+ 
+ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+--- a/compositor/src/bin/deniald/options.rs
++++ b/compositor/src/bin/deniald/options.rs
+@@ -176,6 +176,7 @@
+     #[default]
+     Kms,
+     Anland,
++    Winit,
+ }
+ 
+ #[derive(Debug)]
+@@ -296,7 +297,9 @@
+                         Some("kms") => DisplayBackend::Kms,
+                         Some("anland") if cfg!(feature = "anland") => DisplayBackend::Anland,
+                         Some("anland") => return Err("Anland support is not enabled".into()),
+-                        _ => return Err("--backend needs kms or anland".into()),
++                        Some("winit") if cfg!(feature = "winit") => DisplayBackend::Winit,
++                        Some("winit") => return Err("Winit support is not enabled".into()),
++                        _ => return Err("--backend needs kms, anland, or winit".into()),
+                     }
+                 }
+                 "--device" => device = PathBuf::from(args.next().ok_or("--device needs a path")?),
+@@ -369,7 +372,7 @@
+                 }
+                 "--help" | "-h" => {
+                     println!(
+-                        "Usage: deniald [--backend kms|anland] [--device PATH] [--render-device PATH] [--max-outputs N] \
++                        "Usage: deniald [--backend kms|anland|winit] [--device PATH] [--render-device PATH] [--max-outputs N] \
+                          [--output-config PATH] \
+                          [--output-position NAME=X,Y] \
+                          [--wayland] \
+--- a/compositor/src/bin/deniald/startup.rs
++++ b/compositor/src/bin/deniald/startup.rs
+@@ -211,6 +211,10 @@
+     if options.backend == options::DisplayBackend::Anland {
+         return anland_backend::runtime::run(options);
+     }
++    #[cfg(feature = "winit")]
++    if options.backend == options::DisplayBackend::Winit {
++        return winit_backend::runtime::run(options);
++    }
+     let runtime_limit = options.runtime_limit();
+     // calloop's signal source masks only the thread that creates it. Create it
+     // before settings, libseat, RTKit, graphics drivers, or any Denial worker
+@@ -557,7 +561,7 @@
+             Some(session.clone()),
+             &seat_name,
+             Some(drm_fd.clone()),
+-            render_fd.clone(),
++            Some(render_fd.clone()),
+             wayland_frontend::FrontendConfig {
+                 xwayland_enabled: options.xwayland,
+                 work_area: options.work_area.clone(),
+--- a/compositor/src/bin/deniald/wayland_frontend/input/tablet.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input/tablet.rs
+@@ -184,6 +184,22 @@
+     }
+ }
+ 
++#[cfg(feature = "winit")]
++impl TabletOutputDevice for smithay::backend::winit::WinitVirtualDevice {
++    fn map_position<B, E>(frontend: &mut WaylandFrontend, event: &E) -> Option<Point<f64, Logical>>
++    where
++        B: InputBackend<Device = Self>,
++        E: AbsolutePositionEvent<B> + Event<B>,
++    {
++        let position = super::output_bound_absolute_position::<B, E>(
++            event,
++            frontend.touch_bounds,
++            frontend.touch_transform,
++        );
++        Some(frontend.clamp_pointer(position))
++    }
++}
++
+ fn tablet_position<B, E>(frontend: &mut WaylandFrontend, event: &E) -> Option<Point<f64, Logical>>
+ where
+     B: InputBackend,
+--- a/compositor/src/bin/deniald/wayland_frontend/input.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input.rs
+@@ -4107,15 +4107,17 @@
+     );
+ }
+ 
+-#[cfg(feature = "anland")]
+-pub(in super::super) fn process_routed_input_event(
++#[cfg(feature = "external-output")]
++pub(in super::super) fn process_routed_input_event<B: InputBackend>(
+     state: &mut RuntimeState,
+-    event: InputEvent<crate::anland_backend::seat_input::AnlandInputBackend>,
++    event: InputEvent<B>,
+     power_device: &str,
+-) -> bool {
+-    use crate::anland_backend::seat_input::AnlandInputBackend;
++) -> bool
++where
++    B::Device: tablet::TabletOutputDevice,
++{
+     if let InputEvent::Keyboard { event: key, .. } = &event {
+-        return route_keyboard_event::<AnlandInputBackend>(state, key, power_device);
++        return route_keyboard_event::<B>(state, key, power_device);
+     }
+     if !matches!(
+         &event,
+@@ -4126,7 +4128,7 @@
+     if tablet::process_event(state, &event) {
+         return true;
+     }
+-    // Anland has exactly one consumer output. Its native coordinates already
+-    // refer to this output, without a libinput device-to-connector binding.
++    // External outputs have a single desktop output whose native coordinates
++    // already refer to it, without a libinput device-to-connector binding.
+     process_flutter_input_event(state, event, None)
+ }
+--- a/compositor/src/bin/deniald/wayland_frontend/startup.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/startup.rs
+@@ -21,7 +21,7 @@
+         session: Option<LibSeatSession>,
+         seat_name: &str,
+         display_device: Option<DrmDeviceFd>,
+-        render_device: DrmDeviceFd,
++        render_device: Option<DrmDeviceFd>,
+         config: FrontendConfig,
+     ) -> Result<Self, Box<dyn Error>> {
+         let FrontendConfig {
+@@ -92,7 +92,7 @@
+         // Syncobjs belong on a capable render device, which can be separate
+         // from the KMS device. Keep the display device as a fallback only.
+         let syncobj_device = select_syncobj_device(
+-            &render_device,
++            render_device.as_ref(),
+             display_device.as_ref(),
+             supports_syncobj_eventfd,
+         );
+@@ -313,7 +313,10 @@
+             destroyed_buffers_unpruned: false,
+             dmabuf_bindings_dirty: false,
+             surfaces: SurfaceTable::new(),
+-            shm_snapshot_pool: Arc::new(ShmSnapshotPool::new_for_device(render_device.clone())),
++            shm_snapshot_pool: Arc::new(match render_device {
++                Some(device) => ShmSnapshotPool::new_for_device(device),
++                None => ShmSnapshotPool::new(),
++            }),
+             shm_snapshot_bytes: 0,
+             shm_snapshot_budget_bytes,
+             next_shm_revision: 1,
+@@ -489,11 +492,13 @@
+ }
+ 
+ fn select_syncobj_device<'a, T>(
+-    render_device: &'a T,
++    render_device: Option<&'a T>,
+     display_device: Option<&'a T>,
+     mut supports: impl FnMut(&T) -> bool,
+ ) -> Option<&'a T> {
+-    if supports(render_device) {
++    if let Some(render_device) = render_device
++        && supports(render_device)
++    {
+         Some(render_device)
+     } else if display_device.is_some_and(|device| supports(device)) {
+         display_device
+@@ -517,7 +522,7 @@
+             let render = ("render", render_capable);
+             let display = ("display", display_capable);
+             let mut probes = Vec::new();
+-            let selected = select_syncobj_device(&render, Some(&display), |device| {
++            let selected = select_syncobj_device(Some(&render), Some(&display), |device| {
+                 probes.push(device.0);
+                 device.1
+             });
+@@ -537,8 +542,9 @@
+     #[test]
+     fn syncobj_device_preserves_same_device_selection_and_implicit_fallback() {
+         for capable in [true, false] {
+-            let selected = select_syncobj_device(&capable, Some(&capable), |device| *device);
++            let selected = select_syncobj_device(Some(&capable), Some(&capable), |device| *device);
+             assert_eq!(selected, capable.then_some(&capable));
+         }
++        assert_eq!(select_syncobj_device::<bool>(None, None, |device| *device), None);
+     }
+ }
+--- a/compositor/src/bin/deniald/wayland_frontend.rs
++++ b/compositor/src/bin/deniald/wayland_frontend.rs
+@@ -288,7 +288,7 @@
+ use focus::{ClientSurface, KeyboardFocusTarget};
+ use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
+ use idle_inhibit::IdleInhibitors;
+-#[cfg(feature = "anland")]
++#[cfg(feature = "external-output")]
+ pub(super) use input::process_routed_input_event;
+ use input::{ClientInputRoute, RoutedPointerTarget};
+ pub(super) use input::{init_libinput, reset_all_input_devices};
+--- a/compositor/src/bin/deniald/wire.rs
++++ b/compositor/src/bin/deniald/wire.rs
+@@ -1310,7 +1310,7 @@
+             .map(|window| window.window_id)
+     }
+ 
+-    #[cfg(feature = "anland")]
++    #[cfg(feature = "external-output")]
+     pub(crate) fn recovery_metadata_revision(&self) -> Option<u64> {
+         self.windows_revision
+     }
+--- a/compositor/src/bin/deniald.rs
++++ b/compositor/src/bin/deniald.rs
+@@ -5,6 +5,10 @@
+ #[path = "deniald/anland_backend/mod.rs"]
+ mod anland_backend;
+ 
++#[cfg(feature = "winit")]
++#[path = "deniald/winit_backend/mod.rs"]
++mod winit_backend;
++
+ #[path = "deniald/ambient_display.rs"]
+ mod ambient_display;
+ #[path = "deniald/application_theming.rs"]

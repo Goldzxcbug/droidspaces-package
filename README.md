@@ -6,8 +6,8 @@
 
 | 类别 | 固定 Release 标签 | 覆盖发行版（ARM64） | 触发方式 | 安装入口 |
 | --- | --- | --- | --- | --- |
-| Anland 桌面组件（KDE / GNOME / Niri / Hyprland / Mango / Denial） | `anland-<组件>-packages` | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-*.sh` |
-| Anland Next session | `anland-session-packages` | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-next.sh` |
+| Wayland 桌面组件（Anland：KDE / GNOME / Niri / Hyprland / Mango / Denial；Zygone：Niri / Hyprland / Mango / Denial） | `anland-<组件>-packages`（固定 Tag 保持不变） | Anland：Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM；Zygone：Niri（Ubuntu 26.04 / Debian 13）、Hyprland（Fedora 43/44/45）、Mango（全 6 发行版）、Denial（全 6 发行版，`winit` 嵌套 Wayland 后端） | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-*.sh`、`install-zygone-compositor.sh` |
+| Next Session Wayland | `anland-session-packages`（固定 Tag 保持不变） | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-next.sh` |
 | Mesa + 视频编解码（VA-API） | `mesa-for-android-container` | Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | `install-mesa.sh` |
 | Hangover Wine | `hangover-wine-packages` | Ubuntu 24.04/25.10/26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每周日 10:00（UTC+8）/ 手动 | `install-hangover-wine.sh` |
 | Wine 开源替代字体 | `winefonts` | 通用（与发行版无关） | 本地脚本发布 | `install-winefonts.sh` |
@@ -21,7 +21,7 @@
 
 | 工作流 / 脚本 | 说明 | 默认源码来源 |
 | --- | --- | --- |
-| **构建 Anland 软件包**（`build-anland-packages.yml` + `build-anland-compositor.yml`） | 七条独立流水线并行构建与发布。每次先将 ref 解析为单个提交；`all` 中失败的平台沿用固定 Release 的旧包，指定单平台失败时不更新该 Release，没有新包时跳过发布。桌面包包含配套 patched Xwayland，依赖由目标系统的 apt、dnf 或 pacman 管理。 | KDE、GNOME、Niri、Hyprland、Mango、Denial：`https://github.com/SuperTurtleDev/anland.git` 的 `legacy` 分支；Next session：`https://github.com/SuperTurtleDev/anland.git` 的 `main` 分支。 |
+| **构建 Wayland 桌面软件包**（`build-anland-packages.yml` + `build-anland-compositor.yml` + `build-zygone-compositor.yml`） | Anland 七条流水线与 Zygone 合成器四条流水线独立并行构建（`zygone-denial` 复用 `anland-denial-packages` 中的预编译 Flutter 引擎与 Shell 资产），复用同一批固定 Release Tag（`anland-*-packages` / `anland-session-packages`，标签名保持不变）。Anland 合成器资产与 Zygone 资产（`zygone-<组件>-*`、`zygone-<组件>-manifest`、`zygone-<组件>-SHA256SUMS`）在同一 Release 内独立共存，通过 `scripts/merge-release-notes.py` 的标记区块互不覆盖；Anland 包包含配套 patched Xwayland，Zygone 包不修改或替换系统 Xwayland。 | Anland 桌面组件：`https://github.com/SuperTurtleDev/anland.git` 的 `legacy` 分支；Next session：`main` 分支；Zygone 合成器：上游 `niri-wm/niri` + `xwayland-satellite`、`hyprwm/Hyprland` 栈 + `xdg-desktop-portal-hyprland`、`DreamMaoMao/mango` + `wlroots`（启用 `wayland,drm,libinput`）+ `scenefx`、`denialwm/denial` + `patches/denial-winit/`（`--backend winit`）。 |
 | **分发 Mesa for Android Container**（`distribute-mesa.yml`） | 按版本号去重分发上游 Mesa 资产（保留所选版本及此前最多两个不同版本号），可选补充构建上游未提供的 Debian 12（bookworm）ARM64 资产（默认跳过并复用上次发布），同时同步 `msm_drm_drv_video.so` VA-API 驱动，生成 `mesa-distribution-manifest` 与 `mesa-versions-manifest`。 | Mesa：`https://github.com/lfdevs/mesa-for-android-container`；媒体解码：`https://github.com/Goldzxcbug/droidspaces-media-decode`。 |
 | **构建 Hangover Wine 软件包**（`build-wine.yml`） | 构建各发行版 ARM64 原生 Hangover Wine 包并生成 `hangover-wine-manifest`；支持 `all` 或替换单个平台。 | `https://github.com/mikugirls/hangover.git` 的 `main` 分支。 |
 | **构建 Mission Center 软件包**（`build-mission-center.yml`） | 在目标发行版容器内原生编译并直接发布可安装的 `.deb` / `.rpm` / `.pkg.tar.zst` 原生包、独立 `install-mission-center.sh` 与 `mission-center-manifest`。 | `https://github.com/Goldzxcbug/mission-center.git` 的 `main` 分支（含容器与移动端 SoC 硬件适配）。 |
@@ -46,10 +46,13 @@ sudo bash install-tui.sh --source github
 
 ### 从组件 Release 直接安装
 
-- **Anland 组件**：从对应 `anland-<组件>-packages` 或 `anland-session-packages` Release 下载 `Gold-bug-tui.tar.gz`，保持解压后的 `tui/` 和 `tui/lib/` 目录完整：
+- **Wayland 桌面组件（Anland / Zygone）**：从对应固定 Release（Tag 仍为 `anland-<组件>-packages` 或 `anland-session-packages`）或 `Gold-bug-tui` 下载 `Gold-bug-tui.tar.gz`，保持解压后的 `tui/` 和 `tui/lib/` 目录完整：
   ```bash
   tar -xzf Gold-bug-tui.tar.gz
+  # 安装 Anland 补丁组件
   sudo bash tui/install-anland-niri.sh --1
+  # 或安装 Zygone 原版预编译合成器（不替换系统 Xwayland）
+  sudo bash tui/install-zygone-compositor.sh niri --1
   ```
 - **Mesa / Hangover Wine / Wine 字体**：可直接使用 TUI，也可从对应 Release 下载独立渲染好的单文件脚本（发布时通过 `scripts/render-standalone-installer.sh` 自动内联 `lib/operation-common.sh`）运行，例如 `sudo bash install-mesa.sh --1`。
 
@@ -58,5 +61,5 @@ sudo bash install-tui.sh --source github
 ### 清单、共享库与 CNB 同步
 
 - **共享库**：`scripts/tui/lib/` 中的共享函数（事务锁与备份恢复 `operation-common.sh` 及 Anland 共用库 `anland-*.sh`）随 `Gold-bug-tui.tar.gz` 一起打包发布，系统安装目标为 `/usr/local/lib/droidspaces/tui/`。RootFS 构建通过 `sync-tui.sh` 下载校验同一压缩包并安装到容器内。
-- **校验清单**：Anland 桌面归档目录为 `anland-<组件>-packages/<小写平台>/`，由 `anland-<组件>-manifest` 映射附件与摘要（Niri、Hyprland、Mango、Denial 和 Next session 同时提供 `SHA256SUMS`）；Mesa、Hangover Wine 与 Wine 字体均附带各自 manifest 供 GitHub/CNB 校验；沿用的旧包保留自身构建信息。
+- **校验清单**：Anland 桌面归档目录为 `anland-<组件>-packages/<小写平台>/`，由 `anland-<组件>-manifest` 映射附件与摘要（Niri、Hyprland、Mango、Denial 和 Next session 同时提供 `SHA256SUMS`）；Zygone 原版合成器归档目录为 `zygone-<组件>-packages/<小写平台>/`，由同一 `anland-<组件>-packages` Release 内的 `zygone-<组件>-manifest` 与 `zygone-<组件>-SHA256SUMS` 独立校验；Mesa、Hangover Wine 与 Wine 字体均附带各自 manifest 供 GitHub/CNB 校验；沿用的旧包保留自身构建信息。所有固定 Release Tag 均保持不变。
 - **CNB 同步**：所有自动发布工作流默认同步到 CNB，需要配置仓库 Secret `CNB_TOKEN` 和 Variable `CNB_REPO`，手动触发时可关闭 `publish_cnb`。

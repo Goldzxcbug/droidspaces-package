@@ -1,4 +1,4 @@
-name: 构建单个 Anland 合成器软件包
+name: 构建单个合成器软件包（Anland）
 
 on:
   workflow_call:
@@ -455,7 +455,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-26.04
     concurrency:
-      group: anland-${{ inputs.compositor }}-package-release
+      group: release-anland-${{ inputs.compositor }}-packages
       cancel-in-progress: false
     env:
       COMPOSITOR: ${{ inputs.compositor }}
@@ -505,6 +505,7 @@ jobs:
           failed single-target request and a run with no successful builds never publish.
           """
           import hashlib
+          import importlib.util
           import json
           import os
           from pathlib import Path
@@ -680,8 +681,9 @@ jobs:
               files = [assets[target] for target in targets if target in assets] + [manifest_name, bundle_name]
               (release_dir / "SHA256SUMS").write_text("".join(f"{digest(release_dir / name)}  {name}\n" for name in files))
               files.append("SHA256SUMS")
-              title = f"Anland {compositor.title()} ARM64 预编译包"
-              notes = [f"# {title}", "", "发行版原生软件包与 patched Xwayland，使用目标系统的 apt、dnf 或 pacman 管理。",
+              title = f"{compositor.title()} Wayland ARM64 预编译包"
+              notes = [f"## Anland {compositor.title()}（含 patched Xwayland）", "",
+                       "发行版原生软件包与 patched Xwayland，使用目标系统的 apt、dnf 或 pacman 管理。",
                        f"归档内目录：`anland-{compositor}-packages/<target>/`。", "",
                        f"本次更新：{', '.join(updated)}。", f"沿用上次发布：{', '.join(reused) or '无'}。",
                        f"暂缺平台：{', '.join(target for target in targets if target not in assets) or '无'}。", "",
@@ -697,8 +699,18 @@ jobs:
                             "卸载时将 `--1` 替换为 `--uninstall`。",
                             "", f"本次构建来源：`{os.environ['ANLAND_REPO']}` @ `{source_commit}`（请求 `{os.environ['ANLAND_REF']}`）。",
                             "沿用平台的实际源码提交保留在各平台元数据中。构建成功不代表已完成设备图形会话测试。"])
+              merger_path = workspace / "scripts" / "merge-release-notes.py"
+              merger_spec = importlib.util.spec_from_file_location("merge_release_notes", merger_path)
+              merger_mod = importlib.util.module_from_spec(merger_spec)
+              merger_spec.loader.exec_module(merger_mod)
+              merged_notes = merger_mod.merge_release_notes(
+                  existing_body=(previous.get("body") if previous else ""),
+                  section_name="ANLAND",
+                  section_content="\n".join(notes),
+                  title=title,
+              )
               notes_path = release_dir / ".release-notes.md"
-              notes_path.write_text("\n".join(notes) + "\n")
+              notes_path.write_text(merged_notes)
 
               if previous:
                   # Same-version daily builds clobber the same asset name. Back up every
@@ -741,7 +753,10 @@ jobs:
                           fail(f"Release update failed; previous assets and release notes restored: {error}")
                   # The manifest has committed. Stale assets are only housekeeping now;
                   # retaining an unused old archive is safer than rolling back good data.
+                  # Never touch zygone-* assets sharing this Release.
                   for entry in previous["assets"]:
+                      if not entry["name"].startswith(f"anland-{compositor}-") and entry["name"] != f"install-anland-{compositor}.sh":
+                          continue
                       if (entry["name"] == f"install-anland-{compositor}.sh" or
                               any(Path(entry["name"]).match(asset_pattern(target)) and entry["name"] != assets[target] for target in updated)):
                           result = gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{entry['id']}", check=False)

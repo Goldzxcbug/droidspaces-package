@@ -207,6 +207,10 @@ ds_operation_record_packages() {
         mango) candidates=(mango-anland xwayland xorg-x11-server-Xwayland) ;;
         denial) candidates=(denial xwayland xorg-x11-server-Xwayland) ;;
         anland-next) candidates=(anland-session) ;;
+        zygone-niri) candidates=(zygone-niri) ;;
+        zygone-hyprland) candidates=(zygone-hyprland) ;;
+        zygone-mango) candidates=(zygone-mango) ;;
+        zygone-denial) candidates=(zygone-denial) ;;
         hangover) candidates=(hangover-wine) ;;
         mission-center) candidates=(mission-center) ;;
     esac
@@ -725,7 +729,7 @@ asset_metadata() {
         droidspaces-zygone.sh) printf 'tui\t/usr/local/bin/droidspaces-zygone' ;;
         droidspaces-video.sh) printf 'tui\t/usr/local/bin/droidspaces-video.sh' ;;
         install-tui.sh) printf 'bootstrap\t-' ;;
-        install-anland-kde.sh|install-anland-gnome.sh|install-anland-next.sh|install-anland-niri.sh|install-anland-hyprland.sh|install-anland-mango.sh|install-anland-denial.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh)
+        install-anland-kde.sh|install-anland-gnome.sh|install-anland-next.sh|install-anland-niri.sh|install-anland-hyprland.sh|install-anland-mango.sh|install-anland-denial.sh|install-zygone-compositor.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh)
             printf 'installer\t/usr/local/sbin/%s' "${name%.sh}"
             ;;
         lib/*.sh)
@@ -829,6 +833,7 @@ parse_files_manifest() {
     done
     for required in droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh droidspaces-zygone.sh install-tui.sh \
         install-anland-{kde,gnome,next,niri,hyprland,mango,denial}.sh \
+        install-zygone-compositor.sh \
         install-{mesa,hangover-wine,winefonts,mission-center}.sh \
         lib/operation-common.sh lib/anland-{common,archive-common,compositor-common}.sh; do
         [[ "${seen_assets[$required]-}" == 1 ]] || die "TUI 压缩包缺少必要文件：$required"
@@ -927,7 +932,7 @@ select_updates() {
         selected["$index"]=1
         case "${ASSET_NAMES[$index]}" in
             install-anland-*.sh|lib/anland-*.sh) anland_changed=true; operation_changed=true ;;
-            droidspaces-tui.sh|droidspaces-gpu.sh|droidspaces-zygone.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh|lib/operation-common.sh)
+            droidspaces-tui.sh|droidspaces-gpu.sh|droidspaces-zygone.sh|install-zygone-compositor.sh|install-mesa.sh|install-hangover-wine.sh|install-winefonts.sh|install-mission-center.sh|lib/operation-common.sh)
                 operation_changed=true
                 ;;
             lib/*) anland_changed=true ;;

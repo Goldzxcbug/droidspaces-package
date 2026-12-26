@@ -256,7 +256,7 @@ for asset_name in "${expected_assets[@]}"; do
     upload_asset_paths[$upload_index]="$asset_path"
     upload_asset_sizes[$upload_index]="$asset_size"
     case "$asset_name" in
-        *-manifest|SHA256SUMS|SHA256SUMS.*)
+        *-manifest|SHA256SUMS|SHA256SUMS.*|*-SHA256SUMS)
             manifest_upload_indexes+=("$upload_index")
             ;;
         *)

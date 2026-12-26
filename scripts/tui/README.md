@@ -1,6 +1,6 @@
 # Droidspaces TUI
 
-此目录直接维护 Droidspaces TUI、七个 Anland 安装入口及其共享函数，整体打包为 `Gold-bug-tui.tar.gz`，发布到固定滚动 Release `Gold-bug-tui`。
+此目录直接维护 Droidspaces TUI、Wayland 桌面组件安装入口（Anland / Zygone）及其共享函数，整体打包为 `Gold-bug-tui.tar.gz`，发布到固定滚动 Release `Gold-bug-tui`（所有固定 Release Tag 保持不变）。
 
 ## 安装与启动
 
@@ -34,7 +34,7 @@ droidspaces-tui --json
 | 入口 | 操作 |
 | --- | --- |
 | `[1] Mesa + VA-API` | 安装、切换或卸载 Mesa，配置 OpenGL/Vulkan 与 Zygone Mesa 兼容选项，管理视频驱动。 |
-| `[2] Anland / Zygone` | `anland-wayland` 下管理当前桌面的 Anland 组件；`zygone-wayland` 下直接打开 `droidspaces-zygone` 实时控制与体检界面，并跳过 Anland 网络版本查询。 |
+| `[2] 桌面组件与会话` | `anland-wayland` 下管理当前桌面的 Anland 组件；`zygone-wayland` 下直接打开 `droidspaces-zygone` 实时控制与体检界面；未指定桌面时可统一选择 Anland 桌面组件、Zygone 控制与双模式切换，或 Zygone 预编译合成器（Niri / Hyprland / Mango / Denial）。 |
 | `[3] Hangover Wine` | 管理 Hangover Wine。 |
 | `[4] Wine 字体` | 管理 Wine 字体包。 |
 | `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM）。 |
@@ -50,15 +50,17 @@ droidspaces-tui --json
 
 查询缓存按来源和平台保存，过期后后台刷新；离线时显示历史结果及检查时间。安装器另行校验下载内容。启动、切换下载源、执行安装或卸载后会刷新状态；进入和返回菜单沿用当前结果。
 
-## Anland 组件
+## Wayland 桌面组件（Anland / Zygone）
 
-桌面入口读取 `/etc/droidspaces-desktop.conf`：KDE/KDE Mobile 对应 Anland KDE，GNOME 对应 Anland GNOME，Niri、Hyprland、Mango、Denial 和 Anland Next 对应各自组件。`none` 或未知桌面进入组件选择页。旧 RootFS 缺少配置时按已安装组件识别。
+桌面入口读取 `/etc/droidspaces-desktop.conf`：KDE/KDE Mobile 对应 KDE，GNOME 对应 GNOME，Niri、Hyprland、Mango、Denial 和 Next session 对应各自组件。`none` 或未知桌面进入统一组件选择页（同时包含 Anland 组件与 Zygone 桌面/原版合成器）。旧 RootFS 缺少配置时按已安装组件识别。
 
-七个 Anland 安装器支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 和 Arch Linux ARM。从组件 Release 或 TUI Release 下载 `Gold-bug-tui.tar.gz` 后运行：
+七个 Anland 安装器支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 和 Arch Linux ARM；Zygone 预编译合成器安装器 `install-zygone-compositor.sh`（安装路径 `/usr/local/sbin/install-zygone-compositor`）从同一固定 Release Tag（`anland-<compositor>-packages`，Tag 保持不变）读取 `zygone-<compositor>-manifest` 并安装不替换系统 Xwayland 的原生包（`zygone-niri` 面向 Ubuntu 26.04 / Debian 13，`zygone-hyprland` 面向 Fedora 43/44/45，`zygone-mango` 与 `zygone-denial` 面向全 6 发行版）。从组件 Release 或 TUI Release 下载 `Gold-bug-tui.tar.gz` 后运行：
 
 ```bash
 tar -xzf Gold-bug-tui.tar.gz
 sudo bash tui/install-anland-niri.sh --1
+# 或安装 Zygone 原版合成器预编译包
+sudo bash tui/install-zygone-compositor.sh mango --1
 ```
 
 保留解压后的目录结构，安装器通过 `source` 加载相邻 `lib/` 中的共享函数。已经安装到系统的入口则加载 `/usr/local/lib/droidspaces/tui/`。在本仓库内也可直接运行 `sudo bash scripts/tui/install-anland-niri.sh --1`。
@@ -85,8 +87,8 @@ droidspaces-zygone --switch-backend anland-wayland --source cnb
 ```
 
 - **实时控制（免 root，立即生效）**：带超时保护向 `/run/zygone/control` 写入 `touchpad on|off`、`mouse 10..1000`、`rotate 0|90|180|270`、`scale 50..300`、`brightness 1..100`、`cutout on|off`，并将最近一次由 TUI 下发的值记录在 `~/.local/state/droidspaces-tui/zygone-last.env`。
-- **运行体检与维护**：检查 `/run/zygone` 桥接文件、`desktop-session.service`、PipeWire 音频配置、`/etc/environment` 冲突项、GPU 权限及 GNOME/Niri/Hyprland/KDE 专属运行项，并支持一键修复 Zygone 容器配置。
-- **双模式切换（均要求 ARM64）**：KDE / KDE mobile / GNOME 支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM；Niri 支持 Fedora 43/44/45 与 Arch Linux ARM；Hyprland 支持 Arch Linux ARM。采用两阶段安全执行（先完成软件包与运行时变更，再以事务锁备份并更新配置文件），且在 `DISPLAY_BACKEND=zygone-wayland` 下直接执行 `install-anland-*` 会自动拦截防误装。
+- **运行体检与维护**：检查 `/run/zygone` 桥接文件、`desktop-session.service`、PipeWire 音频配置、`/etc/environment` 冲突项、GPU 权限及 GNOME/Niri/Hyprland/Mango/Denial/KDE 专属运行项，并支持一键修复 Zygone 容器配置及更新 Zygone 预编译合成器。
+- **双模式切换（均要求 ARM64）**：KDE / KDE mobile / GNOME / Niri / Hyprland / Mango / Denial 均完整支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM（其中 Niri 在 Debian 13/Ubuntu 26.04、Hyprland 在 Fedora 43/44/45、Mango 与 Denial 在全部 6 发行版通过 `install-zygone-compositor` 安装 Zygone 预编译包，其余走发行版官方源）。采用两阶段安全执行（先完成软件包与运行时变更，再以事务锁备份并更新配置文件），且在 `DISPLAY_BACKEND=zygone-wayland` 下直接执行 `install-anland-*` 会自动拦截防误装。
 
 ## OpenGL 与 Vulkan
 
@@ -141,6 +143,7 @@ droidspaces-video.sh --interval 2 --no-color
 | `droidspaces-gpu.sh`、`droidspaces-video.sh` | GPU 配置（含 Zygone 兼容项）与视频会话监控。 |
 | `install-tui.sh` | TUI 安装、更新、校验和失败恢复。 |
 | `install-anland-*.sh` | 各 Anland 组件的配置和专用安装、卸载步骤。 |
+| `install-zygone-compositor.sh` | Zygone 预编译合成器（`zygone-niri`、`zygone-hyprland`、`zygone-mango`、`zygone-denial`）安装、锁定与卸载，读取 `anland-<组件>-packages` Release 内的 `zygone-<组件>-manifest` 且不替换系统 Xwayland。 |
 | `lib/operation-common.sh` | TUI、GPU 配置与各组件安装器共用的修改锁、日志、阶段状态、备份和恢复函数（`install-tui.sh` 独立内联副本；Mesa、Hangover Wine 与 Wine 字体独立 Release 资产由 `scripts/render-standalone-installer.sh` 在发布时内联）。 |
 | `lib/anland-common.sh` | 七个 Anland 安装器共用的下载、校验、平台和包锁函数（自动加载 `lib/operation-common.sh`）。 |
 | `lib/anland-archive-common.sh` | 六个归档安装器共用的函数。 |

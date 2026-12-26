@@ -209,6 +209,10 @@ ds_operation_record_packages() {
         mango) candidates=(mango-anland xwayland xorg-x11-server-Xwayland) ;;
         denial) candidates=(denial xwayland xorg-x11-server-Xwayland) ;;
         anland-next) candidates=(anland-session) ;;
+        zygone-niri) candidates=(zygone-niri) ;;
+        zygone-hyprland) candidates=(zygone-hyprland) ;;
+        zygone-mango) candidates=(zygone-mango) ;;
+        zygone-denial) candidates=(zygone-denial) ;;
         hangover) candidates=(hangover-wine) ;;
         mission-center) candidates=(mission-center) ;;
     esac

@@ -1,19 +1,23 @@
-name: 构建 Anland 软件包
-run-name: Anland 软件包 ${{ github.run_number }}
+name: 构建 Wayland 桌面软件包
+run-name: Wayland 桌面软件包 ${{ github.run_number }}
 
-# 七条互相独立的流水线合并在这一个工作流里，各自的发布互不干扰：
-#   kde     —— Anland KDE Wayland（kwin + Xwayland），发布 anland-kde-packages
-#   gnome   —— Anland GNOME Wayland（Mutter + patched Xwayland），发布 anland-gnome-packages
-#   niri    —— Anland Niri 多发行版 ARM64 包（niri + patched Xwayland），发布 anland-niri-packages
-#   hyprland —— Anland Hyprland Wayland ARM64 包，发布 anland-hyprland-packages
-#   mango    —— Anland Mango Wayland ARM64 包，发布 anland-mango-packages
-#   denial   —— Anland Denial Wayland ARM64 包，发布 anland-denial-packages
-#   session —— Anland Next session 原生包，发布 anland-session-packages
+# 互相独立的流水线合并在这一个工作流里，各自的发布互不干扰（固定 Release Tag 保持不变）：
+#   kde            —— KDE Wayland（Anland kwin + Xwayland），发布 anland-kde-packages
+#   gnome          —— GNOME Wayland（Anland Mutter + patched Xwayland），发布 anland-gnome-packages
+#   niri           —— Anland Niri 多发行版 ARM64 包，发布 anland-niri-packages
+#   hyprland       —— Anland Hyprland Wayland ARM64 包，发布 anland-hyprland-packages
+#   mango          —— Anland Mango Wayland ARM64 包，发布 anland-mango-packages
+#   denial         —— Anland Denial Wayland ARM64 包，发布 anland-denial-packages
+#   session        —— Anland Next session 原生包，发布 anland-session-packages
+#   zygone-niri    —— Zygone 原版 Niri + xwayland-satellite（Ubuntu 26.04 / Debian 13），发布 anland-niri-packages
+#   zygone-hyprland —— Zygone 原版 Hyprland 栈（Fedora 43/44/45），发布 anland-hyprland-packages
+#   zygone-mango   —— Zygone 原版 MangoWC + wlroots(wayland) + scenefx（6 发行版），发布 anland-mango-packages
+#   zygone-denial  —— Zygone Denial（winit 嵌套 Wayland 后端，6 发行版），发布 anland-denial-packages
 # 每条流水线由一个布尔开关控制，可以同时打开，构建与上传都并行进行；
 # 关闭的流水线不会产生任何 job，也不会触碰它自己的固定发布。
 on:
   schedule:
-    # 每天北京时间 08:00（UTC 00:00）构建全部七套软件包。
+    # 每天北京时间 08:00（UTC 00:00）构建全部软件包。
     - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
@@ -177,6 +181,75 @@ on:
         required: true
         type: string
         default: main
+      # —— Zygone 原版 Niri ——
+      build_zygone_niri:
+        description: 构建 Zygone 原版 Niri ARM64 软件包（Ubuntu 26.04 / Debian 13，不替换 Xwayland）
+        required: true
+        type: boolean
+        default: true
+      zygone_niri_target:
+        description: Zygone Niri 构建目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ubuntu2604
+          - debian13
+      # —— Zygone 原版 Hyprland ——
+      build_zygone_hyprland:
+        description: 构建 Zygone 原版 Hyprland ARM64 软件包（Fedora 43/44/45，不替换 Xwayland）
+        required: true
+        type: boolean
+        default: true
+      zygone_hyprland_target:
+        description: Zygone Hyprland 构建目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - fedora43
+          - fedora44
+          - fedora45
+      # —— Zygone 原版 Mango ——
+      build_zygone_mango:
+        description: 构建 Zygone 原版 MangoWC ARM64 软件包（全 6 发行版，wlroots 启用 wayland 后端）
+        required: true
+        type: boolean
+        default: true
+      zygone_mango_target:
+        description: Zygone Mango 构建目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ubuntu2604
+          - debian13
+          - fedora43
+          - fedora44
+          - fedora45
+          - arch
+      # —— Zygone Denial ——
+      build_zygone_denial:
+        description: 构建 Zygone Denial ARM64 软件包（全 6 发行版，winit 嵌套 Wayland 后端，复用 Anland Flutter 引擎）
+        required: true
+        type: boolean
+        default: true
+      zygone_denial_target:
+        description: Zygone Denial 构建目标
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - ubuntu2604
+          - debian13
+          - fedora43
+          - fedora44
+          - fedora45
+          - arch
 
 permissions:
   contents: write
@@ -193,6 +266,10 @@ jobs:
       hyprland: ${{ steps.select.outputs.hyprland }}
       mango: ${{ steps.select.outputs.mango }}
       denial: ${{ steps.select.outputs.denial }}
+      zygone_niri: ${{ steps.select.outputs.zygone_niri }}
+      zygone_hyprland: ${{ steps.select.outputs.zygone_hyprland }}
+      zygone_mango: ${{ steps.select.outputs.zygone_mango }}
+      zygone_denial: ${{ steps.select.outputs.zygone_denial }}
     steps:
       - name: 选择要构建的流水线
         id: select
@@ -205,11 +282,15 @@ jobs:
           HYPRLAND_INPUT: ${{ inputs.build_hyprland }}
           MANGO_INPUT: ${{ inputs.build_mango }}
           DENIAL_INPUT: ${{ inputs.build_denial }}
+          ZYGONE_NIRI_INPUT: ${{ inputs.build_zygone_niri }}
+          ZYGONE_HYPRLAND_INPUT: ${{ inputs.build_zygone_hyprland }}
+          ZYGONE_MANGO_INPUT: ${{ inputs.build_zygone_mango }}
+          ZYGONE_DENIAL_INPUT: ${{ inputs.build_zygone_denial }}
         shell: bash
         run: |
           set -euo pipefail
 
-          # 定时构建始终构建全部七套软件包；手动触发按各自开关决定。
+          # 定时构建始终构建全部软件包；手动触发按各自开关决定。
           if [ "$EVENT_NAME" = schedule ]; then
             kde=true
             gnome=true
@@ -218,6 +299,10 @@ jobs:
             hyprland=true
             mango=true
             denial=true
+            zygone_niri=true
+            zygone_hyprland=true
+            zygone_mango=true
+            zygone_denial=true
           else
             kde="${KDE_INPUT:-false}"
             gnome="${GNOME_INPUT:-false}"
@@ -226,11 +311,17 @@ jobs:
             hyprland="${HYPRLAND_INPUT:-false}"
             mango="${MANGO_INPUT:-false}"
             denial="${DENIAL_INPUT:-false}"
+            zygone_niri="${ZYGONE_NIRI_INPUT:-false}"
+            zygone_hyprland="${ZYGONE_HYPRLAND_INPUT:-false}"
+            zygone_mango="${ZYGONE_MANGO_INPUT:-false}"
+            zygone_denial="${ZYGONE_DENIAL_INPUT:-false}"
           fi
 
           enabled=()
           for entry in "kde=$kde" "gnome=$gnome" "session=$session" "niri=$niri" \
-                       "hyprland=$hyprland" "mango=$mango" "denial=$denial"; do
+                       "hyprland=$hyprland" "mango=$mango" "denial=$denial" \
+                       "zygone_niri=$zygone_niri" "zygone_hyprland=$zygone_hyprland" \
+                       "zygone_mango=$zygone_mango" "zygone_denial=$zygone_denial"; do
             if [ "${entry#*=}" = true ]; then
               enabled+=("${entry%%=*}")
             fi
@@ -248,6 +339,10 @@ jobs:
             echo "hyprland=$hyprland"
             echo "mango=$mango"
             echo "denial=$denial"
+            echo "zygone_niri=$zygone_niri"
+            echo "zygone_hyprland=$zygone_hyprland"
+            echo "zygone_mango=$zygone_mango"
+            echo "zygone_denial=$zygone_denial"
           } >> "$GITHUB_OUTPUT"
           echo "本次构建：${enabled[*]}"
 
@@ -308,6 +403,63 @@ jobs:
       compositor: denial
       display_name: Denial
       target: ${{ inputs.denial_target || 'all' }}
+      anland_repo: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
+      anland_ref: ${{ inputs.anland_ref || 'legacy' }}
+      publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
+    secrets:
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+
+  # ===========================================================================
+  # Zygone 原版合成器（Niri / Hyprland / Mango / Denial，共用可复用工作流）
+  # ===========================================================================
+  zygone-niri:
+    name: Zygone Niri
+    needs: select
+    if: ${{ needs.select.outputs.zygone_niri == 'true' }}
+    uses: ./.github/workflows/build-zygone-compositor.yml
+    with:
+      compositor: niri
+      display_name: Niri
+      target: ${{ inputs.zygone_niri_target || 'all' }}
+      publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
+    secrets:
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+
+  zygone-hyprland:
+    name: Zygone Hyprland
+    needs: select
+    if: ${{ needs.select.outputs.zygone_hyprland == 'true' }}
+    uses: ./.github/workflows/build-zygone-compositor.yml
+    with:
+      compositor: hyprland
+      display_name: Hyprland
+      target: ${{ inputs.zygone_hyprland_target || 'all' }}
+      publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
+    secrets:
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+
+  zygone-mango:
+    name: Zygone Mango
+    needs: select
+    if: ${{ needs.select.outputs.zygone_mango == 'true' }}
+    uses: ./.github/workflows/build-zygone-compositor.yml
+    with:
+      compositor: mango
+      display_name: Mango
+      target: ${{ inputs.zygone_mango_target || 'all' }}
+      publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
+    secrets:
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+
+  zygone-denial:
+    name: Zygone Denial
+    needs: [select, denial]
+    if: ${{ always() && !cancelled() && needs.select.outputs.zygone_denial == 'true' && (needs.denial.result == 'success' || needs.denial.result == 'skipped') }}
+    uses: ./.github/workflows/build-zygone-compositor.yml
+    with:
+      compositor: denial
+      display_name: Denial
+      target: ${{ inputs.zygone_denial_target || 'all' }}
       anland_repo: ${{ inputs.anland_repo || 'https://github.com/SuperTurtleDev/anland.git' }}
       anland_ref: ${{ inputs.anland_ref || 'legacy' }}
       publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
@@ -1253,7 +1405,7 @@ jobs:
                   --draft \
                   --latest=false \
                   --target "$GITHUB_SHA" \
-                  --title 'Anland KDE Wayland 预编译包' \
+                  --title 'KDE Wayland 预编译包' \
                   --notes '自动恢复：本次滚动发布更新失败，已恢复上一份可用资产。'
                 gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
               fi
@@ -1287,7 +1439,7 @@ jobs:
             done
             gh release edit "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
-              --title 'Anland KDE Wayland 预编译包' \
+              --title 'KDE Wayland 预编译包' \
               --notes "$release_notes" \
               --draft=false \
               --latest=false
@@ -1296,7 +1448,7 @@ jobs:
               --draft \
               --latest=false \
               --target "$GITHUB_SHA" \
-              --title 'Anland KDE Wayland 预编译包' \
+              --title 'KDE Wayland 预编译包' \
               --notes "$release_notes"
             gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
           fi
@@ -2207,7 +2359,7 @@ jobs:
                   --draft \
                   --latest=false \
                   --target "$GITHUB_SHA" \
-                  --title 'Anland GNOME Wayland 预编译包' \
+                  --title 'GNOME Wayland 预编译包' \
                   --notes '自动恢复：本次滚动发布更新失败，已恢复上一份可用资产。'
                 gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
               fi
@@ -2241,7 +2393,7 @@ jobs:
             done
             gh release edit "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
-              --title 'Anland GNOME Wayland 预编译包' \
+              --title 'GNOME Wayland 预编译包' \
               --notes "$release_notes" \
               --draft=false \
               --latest=false
@@ -2250,7 +2402,7 @@ jobs:
               --draft \
               --latest=false \
               --target "$GITHUB_SHA" \
-              --title 'Anland GNOME Wayland 预编译包' \
+              --title 'GNOME Wayland 预编译包' \
               --notes "$release_notes"
             gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
           fi
@@ -2879,7 +3031,7 @@ jobs:
             done
             gh release edit "$release_tag" \
               --repo "$GITHUB_REPOSITORY" \
-              --title 'Anland Next session ARM64 预编译包' \
+              --title 'Next Session Wayland ARM64 预编译包' \
               --notes "$release_notes" \
               --draft=false \
               --latest=false
@@ -2895,7 +3047,7 @@ jobs:
               --draft \
               --latest=false \
               --target "$GITHUB_SHA" \
-              --title 'Anland Next session ARM64 预编译包' \
+              --title 'Next Session Wayland ARM64 预编译包' \
               --notes "$release_notes"
             gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
           fi

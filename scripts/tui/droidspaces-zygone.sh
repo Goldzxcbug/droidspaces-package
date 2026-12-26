@@ -326,6 +326,39 @@ zg_resolve_installer() {
     command -v "$installed_name" 2>/dev/null || return 1
 }
 
+zg_resolve_zygone_compositor_installer() {
+    local source_name="install-zygone-compositor.sh" installed_name="install-zygone-compositor" candidate
+    if [[ -n "${DROIDSPACES_INSTALLER_DIR:-}" ]]; then
+        candidate="${DROIDSPACES_INSTALLER_DIR%/}/$source_name"
+        [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    fi
+    candidate="$ZYGONE_SCRIPT_DIR/$source_name"
+    [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    candidate="/usr/local/sbin/$installed_name"
+    [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    command -v "$installed_name" 2>/dev/null || return 1
+}
+
+zg_zygone_compositor_installed() {
+    local comp="$1" pkg="zygone-$1"
+    [[ -s "$ZYGONE_COMPONENT_STATE_DIR/$pkg.version" ]] && return 0
+    case "$ZG_SYSTEM_ID" in
+        debian|ubuntu) dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null | grep -Fqx installed && return 0 ;;
+        fedora) rpm -q "$pkg" >/dev/null 2>&1 && return 0 ;;
+        arch|archarm|archlinux) pacman -Q "$pkg" >/dev/null 2>&1 && return 0 ;;
+    esac
+    return 1
+}
+
+zg_uses_zygone_prebuilt_compositor() {
+    case "$ZG_DESKTOP:$ZG_SYSTEM_ID" in
+        niri:debian|niri:ubuntu|hyprland:fedora|mango:debian|mango:ubuntu|mango:fedora|mango:arch|mango:archarm|mango:archlinux|denial:debian|denial:ubuntu|denial:fedora|denial:arch|denial:archarm|denial:archlinux)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 zg_load_last_settings() {
     local file="$ZYGONE_STATE_DIR/zygone-last.env" line key value
     ZG_LAST_TOUCHPAD='' ZG_LAST_MOUSE='' ZG_LAST_ROTATE=''
@@ -478,9 +511,31 @@ zg_desktop_health_lines() {
                 portal=true
             elif command -v pacman >/dev/null 2>&1 && pacman -Q xdg-desktop-portal-hyprland >/dev/null 2>&1; then
                 portal=true
+            elif command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${db:Status-Status}' xdg-desktop-portal-hyprland 2>/dev/null | grep -Fqx installed; then
+                portal=true
+            elif command -v rpm >/dev/null 2>&1 && rpm -q zygone-hyprland >/dev/null 2>&1; then
+                portal=true
             fi
             printf 'Hyprland: /usr/bin/Hyprland=%s  xdg-desktop-portal-hyprland=%s\n' \
                 "$hypr_bin" "$portal"
+            ;;
+        mango)
+            local mango_bin=false mmsg_bin=false cfg=false user_home="${HOME:-}"
+            [[ -x "$root/usr/bin/mango" ]] && mango_bin=true
+            [[ -x "$root/usr/bin/mmsg" ]] && mmsg_bin=true
+            if [[ -n "$user_home" && -f "$user_home/.config/mango/config.conf" ]] || [[ -f "$root/etc/mango/config.conf" ]]; then
+                cfg=true
+            fi
+            printf 'Mango: /usr/bin/mango=%s  /usr/bin/mmsg=%s  config.conf=%s\n' \
+                "$mango_bin" "$mmsg_bin" "$cfg"
+            ;;
+        denial)
+            local denial_bin=false deniald_bin=false shell_ok=false
+            [[ -x "$root/usr/bin/denial-zygone" ]] && denial_bin=true
+            [[ -x "$root/usr/lib/zygone-denial/wm/deniald" ]] && deniald_bin=true
+            [[ -f "$root/usr/lib/zygone-denial/wm/shell/lib/libapp.so" && -f "$root/usr/lib/zygone-denial/wm/shell/lib/libflutter_engine.so" ]] && shell_ok=true
+            printf 'Denial: /usr/bin/denial-zygone=%s  deniald=%s  flutter-shell=%s\n' \
+                "$denial_bin" "$deniald_bin" "$shell_ok"
             ;;
         kde|kde-mobile)
             local kscreen=false
@@ -625,38 +680,10 @@ zg_validate_switch_support() {
     fi
 
     case "$ZG_DESKTOP:$target" in
-        kde:zygone-wayland|kde:anland-wayland|kde-mobile:zygone-wayland|kde-mobile:anland-wayland|gnome:zygone-wayland|gnome:anland-wayland)
+        kde:zygone-wayland|kde:anland-wayland|kde-mobile:zygone-wayland|kde-mobile:anland-wayland|gnome:zygone-wayland|gnome:anland-wayland|niri:zygone-wayland|niri:anland-wayland|hyprland:zygone-wayland|hyprland:anland-wayland|mango:zygone-wayland|mango:anland-wayland|denial:zygone-wayland|denial:anland-wayland)
             return 0
             ;;
-        niri:anland-wayland)
-            return 0
-            ;;
-        niri:zygone-wayland)
-            case "$ZG_SYSTEM_ID:$ZG_SYSTEM_VERSION" in
-                fedora:43*|fedora:44*|fedora:45*|arch:*|archarm:*|archlinux:*) return 0 ;;
-                *)
-                    printf '%s\n' "$(zg_msg \
-                        "Niri 在 ${ZG_SYSTEM_LABEL} 上不支持 Zygone：官方 apt 源不含 niri，仅支持 Fedora 43/44/45 与 Arch Linux ARM。" \
-                        "Niri does not support Zygone on ${ZG_SYSTEM_LABEL}: official apt repos do not contain niri (supported on Fedora 43/44/45 and Arch Linux ARM).")" >&2
-                    return 1
-                    ;;
-            esac
-            ;;
-        hyprland:anland-wayland)
-            return 0
-            ;;
-        hyprland:zygone-wayland)
-            case "$ZG_SYSTEM_ID" in
-                arch|archarm|archlinux) return 0 ;;
-                *)
-                    printf '%s\n' "$(zg_msg \
-                        "Hyprland 在 ${ZG_SYSTEM_LABEL} 上不支持 Zygone：仅 Arch Linux ARM 官方源包含 hyprland。" \
-                        "Hyprland does not support Zygone on ${ZG_SYSTEM_LABEL}: only Arch Linux ARM official repos provide hyprland.")" >&2
-                    return 1
-                    ;;
-            esac
-            ;;
-        anland-next:*|mango:*|denial:*|none:*)
+        anland-next:*|none:*)
             printf '%s\n' "$(zg_msg \
                 "桌面 ${ZG_DESKTOP} 不支持 Zygone 与双模式切换。" \
                 "Desktop ${ZG_DESKTOP} does not support Zygone or dual-backend switching.")" >&2
@@ -706,6 +733,20 @@ zg_anland_component_installed() {
                 debian|ubuntu) [[ -s /var/lib/anland-hyprland/apt-holds ]] && return 0 ;;
                 fedora) rpm -q hyprland-anland >/dev/null 2>&1 && return 0 ;;
                 arch|archarm|archlinux) pacman -Q hyprland-anland >/dev/null 2>&1 && return 0 ;;
+            esac
+            ;;
+        mango)
+            case "$ZG_SYSTEM_ID" in
+                debian|ubuntu) dpkg-query -W -f='${db:Status-Status}' mango-anland 2>/dev/null | grep -Fqx installed && return 0 ;;
+                fedora) rpm -q mango-anland >/dev/null 2>&1 && return 0 ;;
+                arch|archarm|archlinux) pacman -Q mango-anland >/dev/null 2>&1 && return 0 ;;
+            esac
+            ;;
+        denial)
+            case "$ZG_SYSTEM_ID" in
+                debian|ubuntu) dpkg-query -W -f='${db:Status-Status}' denial 2>/dev/null | grep -Fqx installed && return 0 ;;
+                fedora) rpm -q denial >/dev/null 2>&1 && return 0 ;;
+                arch|archarm|archlinux) pacman -Q denial >/dev/null 2>&1 && return 0 ;;
             esac
             ;;
     esac
@@ -990,6 +1031,26 @@ EOF
     fi
 }
 
+zg_ensure_mango_user_config() {
+    local root="$ZYGONE_ROOT_PREFIX" user home_dir cfg_dir cfg_file template=''
+    user="$(zg_resolve_desktop_user)" || return 0
+    home_dir="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+    [[ -n "$home_dir" && -d "$root$home_dir" ]] || return 0
+    cfg_dir="$root$home_dir/.config/mango"
+    cfg_file="$cfg_dir/config.conf"
+    [[ ! -e "$cfg_file" ]] || return 0
+
+    for template in "$root/etc/mango/config.conf" "$root/etc/mango-anland/config.conf"; do
+        if [[ -s "$template" ]]; then
+            install -Dm0644 -- "$template" "$cfg_file" || return 1
+            if [[ -z "$root" ]]; then
+                chown -R "$user:$user" "$root$home_dir/.config" 2>/dev/null || true
+            fi
+            return 0
+        fi
+    done
+}
+
 zg_write_atomic_file() {
     local target="$1" mode="$2" content="$3" dir temporary
     dir="$(dirname -- "$target")"
@@ -1061,7 +1122,9 @@ case "${DESKTOP:-}:${DISPLAY_BACKEND:-}" in
     hyprland:anland-wayland) command_line='exec /usr/bin/hyprland-anland' ;;
     hyprland:zygone-wayland) command_line="${zygone_prep}; exec /usr/bin/Hyprland" ;;
     mango:anland-wayland) command_line='exec /usr/bin/mango-anland' ;;
+    mango:zygone-wayland) command_line="${zygone_prep}; export WLR_BACKENDS=wayland; exec /usr/bin/mango" ;;
     denial:anland-wayland) command_line='exec /usr/bin/denial-anland' ;;
+    denial:zygone-wayland) command_line="${zygone_prep}; exec /usr/bin/denial-zygone" ;;
     *)
         echo "不支持的桌面会话：${DESKTOP:-未设置}/${DISPLAY_BACKEND:-未设置}" >&2
         exit 1
@@ -1124,7 +1187,7 @@ zg_update_environment_for_backend() {
 
     temporary="$(mktemp "$dir/.environment.tmp.XXXXXXXX")" || return 1
     if [[ "$target" == zygone-wayland ]]; then
-        strip_pattern='ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_PRESENT_BACKEND|WAYLAND_DISPLAY|GNOME_WAYLAND_DISPLAY|XWAYLAND_GBM_DEVICE|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE|PULSE_SERVER|QT_QPA_PLATFORM'
+        strip_pattern='ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_PRESENT_BACKEND|WAYLAND_DISPLAY|GNOME_WAYLAND_DISPLAY|XWAYLAND_GBM_DEVICE|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE|PULSE_SERVER|QT_QPA_PLATFORM|WLR_BACKENDS'
         if [[ "$cur_loader" == kgsl || "$cur_gallium" == kgsl ]]; then
             strip_pattern+='|GALLIUM_DRIVER|MESA_LOADER_DRIVER_OVERRIDE|FD_FORCE_KGSL|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3'
             add_assignments+=(
@@ -1136,8 +1199,24 @@ zg_update_environment_for_backend() {
             add_assignments+=('MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3=1')
         fi
         add_assignments+=('QT_QPA_PLATFORM="wayland;xcb"')
+        if [[ "$ZG_DESKTOP" == mango ]]; then
+            add_assignments+=(
+                'XDG_SESSION_CLASS=user'
+                'XDG_SESSION_TYPE=wayland'
+                'XDG_CURRENT_DESKTOP=mango'
+                'XDG_SESSION_DESKTOP=mango'
+                'WLR_BACKENDS=wayland'
+            )
+        elif [[ "$ZG_DESKTOP" == denial ]]; then
+            add_assignments+=(
+                'XDG_SESSION_CLASS=user'
+                'XDG_SESSION_TYPE=wayland'
+                'XDG_CURRENT_DESKTOP=Denial'
+                'XDG_SESSION_DESKTOP=Denial'
+            )
+        fi
     else
-        strip_pattern='MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3'
+        strip_pattern='MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3|WLR_BACKENDS'
         case "$ZG_DESKTOP" in
             kde|kde-mobile)
                 add_assignments+=(
@@ -1198,6 +1277,36 @@ zg_update_environment_for_backend() {
                     'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
                 )
                 ;;
+            mango)
+                add_assignments+=(
+                    'XDG_SESSION_CLASS=user'
+                    'XDG_SESSION_TYPE=wayland'
+                    'XDG_CURRENT_DESKTOP=mango'
+                    'XDG_SESSION_DESKTOP=mango'
+                    'ANLAND=1'
+                    'ANLAND_PRESENT_BACKEND=legacy'
+                    'ANLAND_SOCKET=/run/display.sock'
+                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                )
+                ;;
+            denial)
+                add_assignments+=(
+                    'XDG_SESSION_CLASS=user'
+                    'XDG_SESSION_TYPE=wayland'
+                    'XDG_CURRENT_DESKTOP=Denial'
+                    'XDG_SESSION_DESKTOP=Denial'
+                    'ANLAND=1'
+                    'ANLAND_PRESENT_BACKEND=legacy'
+                    'ANLAND_SOCKET=/run/display.sock'
+                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                )
+                ;;
         esac
         if [[ -z "$cur_qt" ]]; then
             add_assignments+=('QT_QPA_PLATFORM="wayland;xcb"')
@@ -1209,7 +1318,7 @@ zg_update_environment_for_backend() {
                 'GALLIUM_DRIVER=kgsl'
                 'FD_FORCE_KGSL=1'
             )
-        elif [[ "$ZG_DESKTOP" == niri || "$ZG_DESKTOP" == hyprland ]]; then
+        elif [[ "$ZG_DESKTOP" == niri || "$ZG_DESKTOP" == hyprland || "$ZG_DESKTOP" == mango || "$ZG_DESKTOP" == denial ]]; then
             if [[ -z "$cur_loader" && -z "$cur_gallium" ]]; then
                 add_assignments+=(
                     'MESA_LOADER_DRIVER_OVERRIDE=kgsl'
@@ -1310,7 +1419,7 @@ zg_upgrade_legacy_start_session() {
     local root="$ZYGONE_ROOT_PREFIX"
     local session_bin="$root/usr/local/bin/start-desktop-session"
     [[ -f "$session_bin" ]] || return 0
-    if grep -Fq 'zygone-wayland' "$session_bin" 2>/dev/null; then
+    if grep -Fq 'denial:zygone-wayland' "$session_bin" 2>/dev/null; then
         return 0
     fi
     local content
@@ -1406,6 +1515,8 @@ zg_phase1_to_zygone() {
             fi
             ;;
         niri)
+            local zygone_installer='' src_flag=''
+            local -a zygone_args=(niri)
             if zg_anland_component_installed niri; then
                 installer="$(zg_resolve_installer niri)" || {
                     printf '%s\n' "$(zg_msg '找不到 install-anland-niri 安装脚本。' 'Could not find install-anland-niri.')" >&2
@@ -1414,6 +1525,15 @@ zg_phase1_to_zygone() {
                 "$installer" --uninstall || return 1
             fi
             case "$ZG_SYSTEM_ID" in
+                debian|ubuntu)
+                    zygone_installer="$(zg_resolve_zygone_compositor_installer)" || {
+                        printf '%s\n' "$(zg_msg '找不到 install-zygone-compositor 安装脚本，请先更新 TUI。' 'Could not find install-zygone-compositor; please update the TUI first.')" >&2
+                        return 1
+                    }
+                    src_flag="$(zg_source_flag "$ZG_SOURCE")"
+                    [[ -z "$src_flag" ]] || zygone_args+=("$src_flag")
+                    "$zygone_installer" "${zygone_args[@]}" || return 1
+                    ;;
                 fedora)
                     dnf install -y --setopt=install_weak_deps=False niri xwayland-satellite || return 1
                     ;;
@@ -1425,6 +1545,8 @@ zg_phase1_to_zygone() {
             zg_ensure_niri_user_config || return 1
             ;;
         hyprland)
+            local zygone_installer='' src_flag=''
+            local -a zygone_args=(hyprland)
             if zg_anland_component_installed hyprland; then
                 installer="$(zg_resolve_installer hyprland)" || {
                     printf '%s\n' "$(zg_msg '找不到 install-anland-hyprland 安装脚本。' 'Could not find install-anland-hyprland.')" >&2
@@ -1432,7 +1554,82 @@ zg_phase1_to_zygone() {
                 }
                 "$installer" --uninstall || return 1
             fi
-            pacman -S --noconfirm --needed hyprland xdg-desktop-portal-hyprland xorg-xwayland || return 1
+            case "$ZG_SYSTEM_ID" in
+                debian)
+                    local bp_file="$root/etc/apt/sources.list.d/droidspaces-hyprland.sources"
+                    if ! apt-get indextargets --no-release-info --format '$(RELEASE)' 'Identifier: Packages' 2>/dev/null | grep -Fxq trixie-backports; then
+                        cat > "$bp_file" <<'EOF'
+Types: deb
+URIs: https://deb.debian.org/debian
+Suites: trixie-backports
+Components: main
+Architectures: arm64
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+                    fi
+                    DEBIAN_FRONTEND=noninteractive apt-get update && \
+                        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                            xwayland qt6-wayland \
+                            hyprland/trixie-backports xdg-desktop-portal-hyprland/trixie-backports \
+                            hyprlauncher/trixie-backports \
+                            libxkbcommon0/trixie-backports libxkbcommon-x11-0/trixie-backports || return 1
+                    ;;
+                ubuntu)
+                    DEBIAN_FRONTEND=noninteractive apt-get update && \
+                        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                            xwayland qt6-wayland hyprland xdg-desktop-portal-hyprland || return 1
+                    ;;
+                fedora)
+                    zygone_installer="$(zg_resolve_zygone_compositor_installer)" || {
+                        printf '%s\n' "$(zg_msg '找不到 install-zygone-compositor 安装脚本，请先更新 TUI。' 'Could not find install-zygone-compositor; please update the TUI first.')" >&2
+                        return 1
+                    }
+                    src_flag="$(zg_source_flag "$ZG_SOURCE")"
+                    [[ -z "$src_flag" ]] || zygone_args+=("$src_flag")
+                    "$zygone_installer" "${zygone_args[@]}" || return 1
+                    ;;
+                arch|archarm|archlinux)
+                    pacman -S --noconfirm --needed hyprland xdg-desktop-portal-hyprland xorg-xwayland || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        mango)
+            local zygone_installer='' src_flag=''
+            local -a zygone_args=(mango)
+            if zg_anland_component_installed mango; then
+                installer="$(zg_resolve_installer mango)" || {
+                    printf '%s\n' "$(zg_msg '找不到 install-anland-mango 安装脚本。' 'Could not find install-anland-mango.')" >&2
+                    return 1
+                }
+                "$installer" --uninstall || return 1
+            fi
+            zygone_installer="$(zg_resolve_zygone_compositor_installer)" || {
+                printf '%s\n' "$(zg_msg '找不到 install-zygone-compositor 安装脚本，请先更新 TUI。' 'Could not find install-zygone-compositor; please update the TUI first.')" >&2
+                return 1
+            }
+            src_flag="$(zg_source_flag "$ZG_SOURCE")"
+            [[ -z "$src_flag" ]] || zygone_args+=("$src_flag")
+            "$zygone_installer" "${zygone_args[@]}" || return 1
+            zg_ensure_mango_user_config || return 1
+            ;;
+        denial)
+            local zygone_installer='' src_flag=''
+            local -a zygone_args=(denial)
+            if zg_anland_component_installed denial; then
+                installer="$(zg_resolve_installer denial)" || {
+                    printf '%s\n' "$(zg_msg '找不到 install-anland-denial 安装脚本。' 'Could not find install-anland-denial.')" >&2
+                    return 1
+                }
+                "$installer" --uninstall || return 1
+            fi
+            zygone_installer="$(zg_resolve_zygone_compositor_installer)" || {
+                printf '%s\n' "$(zg_msg '找不到 install-zygone-compositor 安装脚本，请先更新 TUI。' 'Could not find install-zygone-compositor; please update the TUI first.')" >&2
+                return 1
+            }
+            src_flag="$(zg_source_flag "$ZG_SOURCE")"
+            [[ -z "$src_flag" ]] || zygone_args+=("$src_flag")
+            "$zygone_installer" "${zygone_args[@]}" || return 1
             ;;
         *) return 1 ;;
     esac
@@ -1470,6 +1667,15 @@ zg_phase1_to_anland() {
                 'Arch Hyprland Anland packages require libdisplay-info.so=3-64, which is missing; aborting switch to protect the current system.')" >&2
             return 1
         fi
+    fi
+
+    if zg_uses_zygone_prebuilt_compositor && zg_zygone_compositor_installed "$ZG_DESKTOP"; then
+        local zygone_installer=''
+        zygone_installer="$(zg_resolve_zygone_compositor_installer)" || {
+            printf '%s\n' "$(zg_msg '找不到 install-zygone-compositor 安装脚本，请先更新 TUI。' 'Could not find install-zygone-compositor; please update the TUI first.')" >&2
+            return 1
+        }
+        "$zygone_installer" "$ZG_DESKTOP" --uninstall || return 1
     fi
 
     installer="$(zg_resolve_installer "$component")" || {
@@ -1547,6 +1753,10 @@ zg_cmd_repair_config() {
                 zg_compile_touch_shim || return 1
             fi
         fi
+    elif [[ "$ZG_DESKTOP" == niri ]]; then
+        zg_ensure_niri_user_config || true
+    elif [[ "$ZG_DESKTOP" == mango ]]; then
+        zg_ensure_mango_user_config || true
     fi
     zg_apply_config_transaction zygone-repair zygone-wayland || return 1
     printf '%b%s%b\n' "$ZG_GREEN" "$(zg_msg 'Zygone 容器配置已修复。' 'Zygone container configuration repaired.')" "$ZG_RESET"
@@ -1764,6 +1974,9 @@ zg_maintenance_menu() {
         if [[ "$ZG_DESKTOP" == kde || "$ZG_DESKTOP" == kde-mobile ]] && command -v kscreen-doctor >/dev/null 2>&1; then
             zg_line "[6] $(zg_msg '重置 KDE 屏幕旋转 (kscreen-doctor output.1.rotation.normal)' 'Reset KDE rotation (kscreen-doctor output.1.rotation.normal)')" "$ZG_CYAN"
         fi
+        if zg_uses_zygone_prebuilt_compositor; then
+            zg_line "[7] $(zg_msg "更新/重装 Zygone 原版 $(zg_desktop_label "$ZG_DESKTOP") 预编译包" "Update/reinstall Zygone vanilla $(zg_desktop_label "$ZG_DESKTOP") package")" "$ZG_CYAN"
+        fi
         zg_line "[G] $(zg_msg '打开 GPU 渲染路径配置' 'Open GPU rendering path settings')" "$ZG_CYAN"
         zg_line "[B] $(zg_msg '切换显示模式 (Anland ↔ Zygone)' 'Switch display backend (Anland ↔ Zygone)')" "$ZG_CYAN"
         printf '\n'
@@ -1790,6 +2003,20 @@ zg_maintenance_menu() {
             6)
                 if [[ "$ZG_DESKTOP" == kde || "$ZG_DESKTOP" == kde-mobile ]] && command -v kscreen-doctor >/dev/null 2>&1; then
                     kscreen-doctor output.1.rotation.normal || true
+                    zg_pause
+                fi
+                ;;
+            7)
+                if zg_uses_zygone_prebuilt_compositor; then
+                    local zc_installer='' src_flag=''
+                    local -a zc_args=("$ZG_DESKTOP")
+                    if zc_installer="$(zg_resolve_zygone_compositor_installer)"; then
+                        src_flag="$(zg_source_flag "$ZG_SOURCE")"
+                        [[ -z "$src_flag" ]] || zc_args+=("$src_flag")
+                        "$zc_installer" "${zc_args[@]}" || true
+                    else
+                        zg_line "$(zg_msg '找不到 install-zygone-compositor。' 'install-zygone-compositor was not found.')" "$ZG_RED"
+                    fi
                     zg_pause
                 fi
                 ;;
