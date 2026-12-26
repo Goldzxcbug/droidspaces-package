@@ -231,6 +231,7 @@ jobs:
             -v "$output_dir:/build" \
             --mount "type=bind,source=$build_script,target=/run/build-zygone.sh,readonly" \
             --mount "type=bind,source=$PWD/scripts/retry-apt-update.sh,target=/run/retry-apt-update.sh,readonly" \
+            --mount "type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/run/anland-ci-ca-certificates.crt,readonly" \
             "${extra_mounts[@]}" \
             "$DISTRO_IMAGE" \
             bash /run/build-zygone.sh

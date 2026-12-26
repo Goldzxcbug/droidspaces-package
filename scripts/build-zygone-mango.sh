@@ -230,13 +230,14 @@ clone_repo mango "$MANGO_REPO" "$MANGO_REF" "$SRC_DIR/mango"
 MANGO_COMMIT="$(git -C "$SRC_DIR/mango" rev-parse HEAD)"
 [[ "$MANGO_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "Invalid mango commit: $MANGO_COMMIT"
 
-# Build wlroots with wayland,drm,libinput backends explicitly enabled for Zygone nested Wayland.
+# Build wlroots with drm,libinput (the Wayland nested backend is built unconditionally by wlroots
+# whenever wayland-client is present; -Dbackends only lists auto/drm/libinput/x11).
 build_meson_into_stage wlroots "$SRC_DIR/wlroots" \
-    -Dexamples=false -Dbackends=wayland,drm,libinput -Drenderers=gles2 \
+    -Dexamples=false -Dbackends=drm,libinput -Drenderers=gles2 \
     -Dallocators=gbm -Dsession=enabled -Dlibliftoff=disabled -Dxwayland=enabled
 
-if ! grep -Eq '^#define[[:space:]]+WLR_HAS_WAYLAND_BACKEND[[:space:]]+1' "$BUILD_DIR/wlroots/include/wlr/config.h"; then
-    die "wlroots was not built with WLR_HAS_WAYLAND_BACKEND=1"
+if ! nm -D "$STAGE_DIR$PREFIX/lib"/libwlroots*.so* 2>/dev/null | grep -Eq ' T wlr_wl_backend_create$'; then
+    die "wlroots was not built with the Wayland nested backend (missing wlr_wl_backend_create)"
 fi
 
 build_meson_into_stage scenefx "$SRC_DIR/scenefx" \
