@@ -140,6 +140,22 @@ if old in text:
 PY_F43_COMPAT
 fi
 
+# hyprutils >= 0.14 marks CSharedPointer::operator bool() explicit.
+python3 - "$SOURCE_ROOT/xdg-desktop-portal-hyprland" <<'PY_XDPH_COMPAT'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+patches = [
+    ("src/portals/Screencopy.cpp", "return m_sState.toplevel;", "return static_cast<bool>(m_sState.toplevel);"),
+    ("src/shared/ToplevelManager.cpp", "(uintptr_t)m_pManager,", "(uintptr_t)m_pManager.get(),"),
+]
+for rel, old, new in patches:
+    path = root / rel
+    if path.is_file():
+        text = path.read_text()
+        if old in text:
+            path.write_text(text.replace(old, new, 1))
+PY_XDPH_COMPAT
+
 export PATH="$TOOLS/bin:$STAGE$PREFIX/bin:$PATH"
 export PKG_CONFIG_PATH="$TOOLS/lib/pkgconfig:$TOOLS/share/pkgconfig:$STAGE$PREFIX/lib/pkgconfig:$STAGE$PREFIX/share/pkgconfig"
 export CMAKE_PREFIX_PATH="$TOOLS:$STAGE$PREFIX"
