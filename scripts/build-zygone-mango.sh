@@ -196,7 +196,7 @@ if [[ "$PKG_FORMAT" == deb ]]; then
             -Dxkb-config-extra-path=/etc/xkb -Dx-locale-root=/usr/share/X11/locale
         BOOTSTRAP_BUILT+=(libxkbcommon)
     fi
-    if ! pkg-config --exists 'pixman-1 >= 0.43'; then
+    if ! pkg-config --exists 'pixman-1 >= 0.46'; then
         fetch_tarball pixman \
             "https://cairographics.org/releases/pixman-0.46.4.tar.gz" \
             "d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c" \
@@ -207,7 +207,7 @@ if [[ "$PKG_FORMAT" == deb ]]; then
 fi
 
 for requirement in 'wayland-server >= 1.24' 'wayland-client >= 1.24' 'wayland-protocols >= 1.47' \
-    'libdrm >= 2.4.129' 'xkbcommon >= 1.11' 'pixman-1 >= 0.43'; do
+    'libdrm >= 2.4.129' 'xkbcommon >= 1.11' 'pixman-1 >= 0.46'; do
     pkg-config --print-errors --exists "$requirement"
 done
 
@@ -236,7 +236,8 @@ build_meson_into_stage wlroots "$SRC_DIR/wlroots" \
     -Dwerror=false -Dexamples=false -Dbackends=drm,libinput -Drenderers=gles2 \
     -Dallocators=gbm -Dsession=enabled -Dlibliftoff=disabled -Dxwayland=enabled
 
-if ! nm -D "$STAGE$PREFIX/lib"/libwlroots*.so* 2>/dev/null | grep -Eq ' T wlr_wl_backend_create$'; then
+wlroots_symbols="$(nm -D --defined-only "$STAGE$PREFIX/lib"/libwlroots*.so* 2>/dev/null || true)"
+if ! grep -Eq ' T wlr_wl_backend_create($|@)' <<< "$wlroots_symbols"; then
     die "wlroots was not built with the Wayland nested backend (missing wlr_wl_backend_create)"
 fi
 

@@ -91,7 +91,7 @@ declare -A REPO_REVS=(
     [glaze]="b518eec7a22e56ffa238b072c07f47efa7cea97f"
     [aquamarine]="b77d67648336223a6c8fb88844ae316e7b72b574"
     [hyprland]="${HYPRLAND_REF:-11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947}"
-    [xdg-desktop-portal-hyprland]="${XDPH_REF:-HEAD}"
+    [xdg-desktop-portal-hyprland]="${XDPH_REF:-01e13c0a027a2d177df4dead76ac9d069e2cc8e6}"
 )
 
 declare -A RESOLVED_COMMITS=()
