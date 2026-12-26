@@ -57,13 +57,32 @@ jobs:
   build:
     needs: check-main
     permissions:
-      contents: write
+      contents: read
     uses: ./.github/workflows/build-wine-core.yml
     with:
       build_target: ${{ inputs.build_target || 'all' }}
       hangover_ref: ${{ inputs.hangover_ref || 'droidspaces' }}
       hangover_repo: ${{ inputs.hangover_repo || 'https://github.com/Goldzxcbug/hangover.git' }}
-      publish_release: true
-      publish_cnb: ${{ github.event_name == 'schedule' || inputs.publish_cnb }}
+
+  release:
+    name: 更新 Hangover Wine 滚动发布
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-wine-release.yml
+    with:
+      build_target: ${{ inputs.build_target || 'all' }}
+      hangover_repo: ${{ inputs.hangover_repo || 'https://github.com/Goldzxcbug/hangover.git' }}
+      hangover_ref: ${{ inputs.hangover_ref || 'droidspaces' }}
+      hangover_commit: ${{ needs.build.outputs.hangover_commit }}
+      hangover_version: ${{ needs.build.outputs.hangover_version }}
+      deb_version: ${{ needs.build.outputs.deb_version }}
+      rpm_version: ${{ needs.build.outputs.rpm_version }}
+      arch_version: ${{ needs.build.outputs.arch_version }}
+      droidspaces_revision: ${{ needs.build.outputs.droidspaces_revision }}
+      dxvk_repo: ${{ needs.build.outputs.dxvk_repo }}
+      dxvk_commit: ${{ needs.build.outputs.dxvk_commit }}
+      publish_cnb: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_cnb }}
     secrets:
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}

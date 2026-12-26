@@ -57,16 +57,24 @@ DXVK 不再检出浮动 `main`，而是按 `version.env` 的完整 SHA 检出；
 ## 构建来源与测试路径
 
 - `.github/workflows/build-wine.yml`：生产入口。仅允许 `main` 触发，
-  `permissions: contents: write` 仅在发布作业使用；调度每周日运行，
+  构建作业只读，`permissions: contents: write` 仅在发布作业使用；调度每周日运行，
   预算 `all` 时要求 8 个目标全部新构建成功，任何目标失败都不会更新滚动
   发布。`publish_cnb` 只控制 CNB 同步。
-- `.github/workflows/build-wine-core.yml`：可复用核心逻辑。默认只读权限，
-  发布作业单独申请写权限且要求 `publish_release=true`、`prepare` 和
-  `build` 都成功；构建/测试作业不接收发布 token 或 CNB secret。
-- `.github/workflows/build-wine-test.yml`：只读测试工作流，固定
-  `publish_release=false`、`publish_cnb=false`，只上传 Actions artifact；
+- `.github/workflows/build-wine-core.yml`：只读可复用构建核心，只声明
+  `contents: read` 且不接收发布 token 或 CNB secret，通过
+  `workflow_call` outputs 暴露版本与组件提交。
+- `.github/workflows/build-wine-release.yml`：独立写权限可复用发布工作流，
+  只在构建成功后更新滚动发布并可选同步 CNB。
+- `.github/workflows/build-wine-test.yml`：只读测试工作流，只调用只读构建核心，
+  不接收发布 secret，只上传 Actions artifact；
   推送 `hangover-goldzxcbug` 分支或手动触发（若文件已在默认分支）即可运行，
   可指定候选仓库和 ref。
+
+发布逻辑从核心拆出，是因为 GitHub 在启动可复用工作流前会校验被调用工作流
+所有作业的权限不得超过调用方；若只读测试入口调用的工作流内部声明了
+`contents: write` 作业，整个运行会在创建任何作业前以 `startup_failure`
+失败。拆成只读构建与独立发布两个可复用工作流后，测试入口保持严格只读，
+生产入口仅在构建成功后的发布作业授予写权限。
 
 清单保持 `format=1`、`release_tag=hangover-wine-packages`、目标资产行与
 `${target}_sha256` 不变，安装器兼容性不变；新增目标级字段记录

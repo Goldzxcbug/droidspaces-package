@@ -46,5 +46,3 @@ jobs:
       build_target: ${{ inputs.build_target }}
       hangover_ref: ${{ inputs.hangover_ref }}
       hangover_repo: ${{ inputs.hangover_repo }}
-      publish_release: false
-      publish_cnb: false

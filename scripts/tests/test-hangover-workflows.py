@@ -17,6 +17,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 PRODUCTION = WORKFLOWS / "build-wine.yml"
 TEST = WORKFLOWS / "build-wine-test.yml"
 CORE = WORKFLOWS / "build-wine-core.yml"
+RELEASE = WORKFLOWS / "build-wine-release.yml"
 
 failures: list[str] = []
 
@@ -48,7 +49,7 @@ def shell_runs(data):
                 yield job_name, index, step.get("name", ""), run
 
 
-for path in (PRODUCTION, TEST, CORE):
+for path in (PRODUCTION, TEST, CORE, RELEASE):
     check(path.is_file(), f"missing workflow: {path.name}")
 if failures:
     print("\n".join(failures), file=sys.stderr)
@@ -57,6 +58,7 @@ if failures:
 production = load(PRODUCTION)
 test = load(TEST)
 core = load(CORE)
+release_wf = load(RELEASE)
 
 production_inputs = triggers(production)["workflow_dispatch"]["inputs"]
 check(
@@ -83,23 +85,57 @@ check(
     "check-main" in production["jobs"],
     "production workflow must keep the main-branch guard",
 )
+build_call = production["jobs"]["build"]
 check(
-    production["jobs"]["build"]["with"]["publish_release"] is True,
-    "production caller must pass publish_release=true",
+    build_call.get("permissions", {}).get("contents") == "read",
+    "production build job must stay read-only",
 )
 check(
-    production["jobs"]["build"].get("permissions", {}).get("contents") == "write",
-    "production build job must allow the called release job write permission",
+    "secrets" not in build_call,
+    "production build job must not receive publish secrets",
 )
 check(
-    "secrets" in production["jobs"]["build"]
-    and "CNB_TOKEN" in production["jobs"]["build"]["secrets"],
-    "production caller must pass CNB_TOKEN explicitly",
+    set(build_call.get("with", {})) == {"build_target", "hangover_ref", "hangover_repo"},
+    "production build job must only pass build inputs to read-only core",
+)
+release_call = production["jobs"].get("release", {})
+check(
+    release_call.get("needs") == "build"
+    and release_call.get("uses") == "./.github/workflows/build-wine-release.yml",
+    "production release job must run after build via the release workflow",
 )
 check(
-    "publish_cnb" in production["jobs"]["build"]["with"],
-    "production caller must pass publish_cnb",
+    release_call.get("permissions", {}).get("contents") == "write",
+    "production release job must request write permission explicitly",
 )
+release_if = release_call.get("if", "")
+check(
+    "always()" not in release_if
+    and "needs.build.result == 'success'" in release_if,
+    "production release job must require a successful build without always()",
+)
+check(
+    "secrets" in release_call and "CNB_TOKEN" in release_call["secrets"],
+    "production caller must pass CNB_TOKEN explicitly to release",
+)
+check(
+    "publish_cnb" in release_call.get("with", {}),
+    "production caller must pass publish_cnb to release",
+)
+for key in (
+    "hangover_commit",
+    "hangover_version",
+    "deb_version",
+    "rpm_version",
+    "arch_version",
+    "droidspaces_revision",
+    "dxvk_repo",
+    "dxvk_commit",
+):
+    check(
+        f"needs.build.outputs.{key}" in str(release_call.get("with", {}).get(key, "")),
+        f"production release job must pass {key} from core outputs",
+    )
 
 test_inputs = triggers(test)["workflow_dispatch"]["inputs"]
 check(
@@ -120,9 +156,9 @@ check(
     "test build job must be read-only",
 )
 check(
-    test_call["with"]["publish_release"] is False
-    and test_call["with"]["publish_cnb"] is False,
-    "test workflow must disable release and CNB",
+    set(test_call.get("with", {}))
+    == {"build_target", "hangover_ref", "hangover_repo"},
+    "test workflow must only pass build inputs to read-only core",
 )
 check(
     "secrets" not in test_call,
@@ -141,24 +177,82 @@ check(
     core.get("permissions", {}).get("contents") == "read",
     "core workflow top-level permissions must be read-only",
 )
-release = core["jobs"]["release"]
+core_call = triggers(core)["workflow_call"]
+check(
+    "secrets" not in core_call,
+    "core workflow must not declare publish secrets",
+)
+check(
+    "release" not in core["jobs"],
+    "write-scoped release job must not live in read-only core",
+)
+for job_name, job in core["jobs"].items():
+    job_permissions = job.get("permissions")
+    if job_permissions is not None:
+        check(
+            job_permissions.get("contents") == "read",
+            f"core job {job_name} must stay read-only",
+        )
+for key in (
+    "hangover_commit",
+    "hangover_version",
+    "deb_version",
+    "rpm_version",
+    "arch_version",
+    "droidspaces_revision",
+    "dxvk_repo",
+    "dxvk_commit",
+):
+    check(
+        key in core_call.get("outputs", {}),
+        f"core workflow must expose output {key}",
+    )
+check(
+    "CNB_TOKEN" not in CORE.read_text(),
+    "read-only core workflow must not reference CNB_TOKEN",
+)
+
+release_triggers = triggers(release_wf)
+check(
+    list(release_triggers.keys()) == ["workflow_call"],
+    "release workflow must only be triggered via workflow_call",
+)
+check(
+    release_wf.get("permissions", {}).get("contents") == "write",
+    "release workflow top-level permissions must allow publishing",
+)
+release_inputs = release_triggers["workflow_call"].get("inputs", {})
+for key in (
+    "build_target",
+    "hangover_repo",
+    "hangover_ref",
+    "hangover_commit",
+    "hangover_version",
+    "deb_version",
+    "rpm_version",
+    "arch_version",
+    "droidspaces_revision",
+    "dxvk_repo",
+    "dxvk_commit",
+    "publish_cnb",
+):
+    check(key in release_inputs, f"release workflow must declare input {key}")
+release = release_wf["jobs"]["release"]
 check(
     release.get("permissions", {}).get("contents") == "write",
     "release job must request write permission explicitly",
 )
-release_if = release.get("if", "")
 check(
-    "always()" not in release_if,
-    "release job must not use always()",
+    release.get("concurrency", {}).get("group") == "hangover-wine-package-release",
+    "release job must preserve its serialization group",
 )
 check(
-    "inputs.publish_release" in release_if
-    and "needs.build.result == 'success'" in release_if,
-    "release job must require publish_release and successful build",
+    "needs" not in release and "if" not in release,
+    "release workflow job should not depend on caller-specific needs/if",
 )
 check(
-    release["needs"] == ["prepare", "build"],
-    "release job dependencies changed unexpectedly",
+    "CNB_TOKEN" in release_triggers["workflow_call"].get("secrets", {}),
+    "release workflow must declare optional CNB_TOKEN secret",
 )
 
 release_script = "\n".join(
@@ -221,8 +315,8 @@ check(
     "build job must call core patch and Wine-defaults scripts",
 )
 check(
-    "persist-credentials: false" in core_text,
-    "installer checkout should not persist credentials",
+    "persist-credentials: false" in RELEASE.read_text(),
+    "release installer checkout should not persist credentials",
 )
 
 # Every embedded shell block must parse with bash -n after neutralizing
@@ -231,6 +325,7 @@ for workflow_name, data in (
     ("build-wine.yml", production),
     ("build-wine-test.yml", test),
     ("build-wine-core.yml", core),
+    ("build-wine-release.yml", release_wf),
 ):
     for job_name, index, step_name, run in shell_runs(data):
         sanitized = re.sub(r"\$\{\{.*?\}\}", "PLACEHOLDER", run, flags=re.S)

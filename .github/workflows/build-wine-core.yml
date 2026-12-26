@@ -1,5 +1,4 @@
 name: 构建 Hangover Wine 软件包（可复用核心）
-run-name: Hangover Wine 软件包 ${{ github.run_number }}
 
 on:
   workflow_call:
@@ -13,15 +12,31 @@ on:
       hangover_repo:
         required: true
         type: string
-      publish_release:
-        required: true
-        type: boolean
-      publish_cnb:
-        required: true
-        type: boolean
-    secrets:
-      CNB_TOKEN:
-        required: false
+    outputs:
+      hangover_commit:
+        description: 解析后的 Hangover 完整提交
+        value: ${{ jobs.prepare.outputs.hangover_commit }}
+      hangover_version:
+        description: Hangover 版本号
+        value: ${{ jobs.prepare.outputs.hangover_version }}
+      deb_version:
+        description: DEB 包版本
+        value: ${{ jobs.prepare.outputs.deb_version }}
+      rpm_version:
+        description: RPM 包版本
+        value: ${{ jobs.prepare.outputs.rpm_version }}
+      arch_version:
+        description: Arch 包版本
+        value: ${{ jobs.prepare.outputs.arch_version }}
+      droidspaces_revision:
+        description: Droidspaces 修订号
+        value: ${{ jobs.prepare.outputs.droidspaces_revision }}
+      dxvk_repo:
+        description: DXVK 源码仓库地址
+        value: ${{ jobs.prepare.outputs.dxvk_repo }}
+      dxvk_commit:
+        description: DXVK 固定提交 SHA
+        value: ${{ jobs.prepare.outputs.dxvk_commit }}
 
 permissions:
   contents: read
@@ -949,340 +964,3 @@ jobs:
           path: ${{ steps.package.outputs.asset_path }}
           if-no-files-found: error
           retention-days: 1
-
-  release:
-    name: 更新 Hangover Wine 滚动发布
-    needs: [prepare, build]
-    if: ${{ inputs.publish_release && !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' }}
-    permissions:
-      contents: write
-    concurrency:
-      # 构建可以并行执行，但固定滚动发布必须原地串行更新。
-      group: hangover-wine-package-release
-      cancel-in-progress: false
-    runs-on: ubuntu-26.04
-    steps:
-      - name: 检出安装脚本
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: 下载新构建的软件包资产
-        uses: actions/download-artifact@v7
-        with:
-          pattern: hangover-wine-package-*
-          path: release-assets
-          merge-multiple: true
-
-      - name: 创建清单并更新滚动发布
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HANGOVER_REPO: ${{ inputs.hangover_repo }}
-          HANGOVER_REF: ${{ inputs.hangover_ref }}
-          HANGOVER_COMMIT: ${{ needs.prepare.outputs.hangover_commit }}
-          HANGOVER_VERSION: ${{ needs.prepare.outputs.hangover_version }}
-          DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
-          RPM_VERSION: ${{ needs.prepare.outputs.rpm_version }}
-          ARCH_VERSION: ${{ needs.prepare.outputs.arch_version }}
-          DROIDSPACES_REVISION: ${{ needs.prepare.outputs.droidspaces_revision }}
-          DXVK_REPO: ${{ needs.prepare.outputs.dxvk_repo }}
-          DXVK_COMMIT: ${{ needs.prepare.outputs.dxvk_commit }}
-          BUILD_TARGET_INPUT: ${{ inputs.build_target }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          release_tag=hangover-wine-packages
-          release_dir="$GITHUB_WORKSPACE/release-assets"
-          manifest="$release_dir/hangover-wine-manifest"
-          installer="$release_dir/install-hangover-wine.sh"
-          old_manifest_dir="$RUNNER_TEMP/old-release-manifest"
-          old_manifest="$old_manifest_dir/hangover-wine-manifest"
-          targets=(ubuntu2404 ubuntu2510 ubuntu2604 debian13 fedora43 fedora44 fedora45 arch)
-          meta_fields=(hangover_version package_version hangover_repo hangover_ref hangover_commit deb_version rpm_version arch_version droidspaces_revision wine_commit fex_commit box64_commit dxvk_repo dxvk_commit dxvk_version packaging_commit build_time)
-          declare -A assets=()
-          declare -A sources=()
-          declare -A build_times=()
-          declare -A sha256s=()
-          declare -A meta=()
-          declare -A release_digests=()
-          updated_targets=()
-          reused_targets=()
-          unavailable_targets=()
-          old_manifest_available=false
-          mkdir -p "$release_dir"
-
-          asset_suffix() {
-            case "$1" in
-              ubuntu2404|ubuntu2510|ubuntu2604|debian13) printf '%s\n' '-arm64.tar.gz' ;;
-              fedora43|fedora44|fedora45|arch) printf '%s\n' '-aarch64.tar.gz' ;;
-              *) return 1 ;;
-            esac
-          }
-
-          target_label() {
-            case "$1" in
-              ubuntu2404) printf '%s\n' 'Ubuntu 24.04' ;;
-              ubuntu2510) printf '%s\n' 'Ubuntu 25.10' ;;
-              ubuntu2604) printf '%s\n' 'Ubuntu 26.04' ;;
-              debian13) printf '%s\n' 'Debian 13' ;;
-              fedora43) printf '%s\n' 'Fedora 43' ;;
-              fedora44) printf '%s\n' 'Fedora 44' ;;
-              fedora45) printf '%s\n' 'Fedora 45' ;;
-              arch) printf '%s\n' 'Arch Linux' ;;
-              *) return 1 ;;
-            esac
-          }
-
-          local_asset() {
-            local target="$1" suffix path
-            local -a matches=()
-            suffix="$(asset_suffix "$target")"
-            while IFS= read -r path; do
-              matches+=("${path##*/}")
-            done < <(find "$release_dir" -maxdepth 1 -type f \
-              -name "hangover-wine-${target}-*${suffix}" -print | sort)
-            if [ "${#matches[@]}" -gt 1 ]; then
-              echo "本地有多个资产匹配目标 $target。" >&2
-              return 2
-            fi
-            [ "${#matches[@]}" -eq 1 ] || return 1
-            printf '%s\n' "${matches[0]}"
-          }
-
-          archive_field() {
-            local archive="$1" target="$2" key="$3" metadata_text
-            metadata_text="$(tar -xOzf "$archive" \
-              "hangover-wine-packages/$target/.hangover-wine-build-info" 2>/dev/null)" || return 1
-            printf '%s\n' "$metadata_text" | sed -n "s/^${key}=//p" | sed -n '1p'
-          }
-
-          release_exists=false
-          release_rows=''
-          previous_release_time=''
-          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            release_exists=true
-            release_rows="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
-              --jq '.assets[] | [.name, .id, (.digest // "")] | @tsv')"
-            while IFS=$'\t' read -r name id digest; do
-              [ -n "$name" ] || continue
-              release_digests["$name"]="${digest:-}"
-            done <<< "$release_rows"
-            previous_release_time="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
-              --jq '.published_at // empty')"
-            mkdir -p "$old_manifest_dir"
-            if gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" \
-              --pattern hangover-wine-manifest --dir "$old_manifest_dir" --clobber >/dev/null 2>&1; then
-              old_manifest_available=true
-            fi
-          fi
-
-          old_manifest_field() {
-            local key="$1"
-            [ "$old_manifest_available" = true ] || return 0
-            awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$old_manifest"
-          }
-
-          release_asset() {
-            local target="$1" suffix name id digest
-            local -a matches=()
-            suffix="$(asset_suffix "$target")"
-            while IFS=$'\t' read -r name id digest; do
-              case "$name" in
-                "hangover-wine-${target}-"*"${suffix}") matches+=("$name") ;;
-              esac
-            done <<< "$release_rows"
-            if [ "${#matches[@]}" -gt 1 ]; then
-              echo "滚动发布中有多个资产匹配目标 $target。" >&2
-              return 2
-            fi
-            [ "${#matches[@]}" -eq 1 ] || return 1
-            printf '%s\n' "${matches[0]}"
-          }
-
-          for target in "${targets[@]}"; do
-            if asset="$(local_asset "$target")"; then
-              assets["$target"]="$asset"
-              sources["$target"]='new'
-              for key in "${meta_fields[@]}"; do
-                value="$(archive_field "$release_dir/$asset" "$target" "$key" 2>/dev/null || true)"
-                meta["$target:$key"]="${value:-unknown}"
-              done
-              build_times["$target"]="${meta["$target:build_time"]}"
-              [ "${build_times[$target]}" != unknown ] || build_times["$target"]="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-              meta["$target:build_time"]="${build_times[$target]}"
-              sha256s["$target"]="$(sha256sum "$release_dir/$asset" | awk '{print $1}')"
-              updated_targets+=("$target")
-            else
-              status=$?
-              [ "$status" -eq 1 ] || exit "$status"
-              if [ "$release_exists" = true ] && asset="$(release_asset "$target")"; then
-                assets["$target"]="$asset"
-                sources["$target"]='reused'
-                for key in "${meta_fields[@]}"; do
-                  value="$(old_manifest_field "${target}_${key}")"
-                  if [ -z "$value" ]; then
-                    case "$key" in
-                      hangover_version) value="$(old_manifest_field hangover_version)" ;;
-                      hangover_repo) value="$(old_manifest_field hangover_repo)" ;;
-                      hangover_ref) value="$(old_manifest_field hangover_ref)" ;;
-                      hangover_commit) value="$(old_manifest_field hangover_commit)" ;;
-                      build_time) value="$(old_manifest_field "${target}_build_time")"; [ -n "$value" ] || value="${previous_release_time:-unknown}" ;;
-                      *) value=unknown ;;
-                    esac
-                  fi
-                  meta["$target:$key"]="${value:-unknown}"
-                done
-                build_times["$target"]="${meta["$target:build_time"]}"
-                asset_sha="$(old_manifest_field "${target}_sha256")"
-                if [ -z "$asset_sha" ]; then
-                  digest="${release_digests[$asset]:-}"
-                  if [[ "$digest" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
-                    asset_sha="${BASH_REMATCH[1],,}"
-                  fi
-                fi
-                if [[ ! "$asset_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
-                  echo "沿用的目标 $target 缺少可校验的 SHA-256，拒绝生成清单。" >&2
-                  exit 1
-                fi
-                sha256s["$target"]="${asset_sha,,}"
-                reused_targets+=("$target")
-              else
-                status=$?
-                [ "$status" -eq 1 ] || exit "$status"
-                unavailable_targets+=("$target")
-              fi
-            fi
-          done
-
-          if [ "$BUILD_TARGET_INPUT" = all ]; then
-            if [ "${#updated_targets[@]}" -ne "${#targets[@]}" ]; then
-              echo "全部目标并未全部生成新资产（新构建 ${#updated_targets[@]}/${#targets[@]}，沿用 ${#reused_targets[@]}，缺少 ${#unavailable_targets[@]}），拒绝更新滚动发布。" >&2
-              exit 1
-            fi
-          elif [ "${sources[$BUILD_TARGET_INPUT]:-}" != new ]; then
-            echo "所选目标 $BUILD_TARGET_INPUT 没有生成新资产，本次不更新滚动发布。" >&2
-            exit 1
-          fi
-
-          bash scripts/render-standalone-installer.sh \
-            scripts/tui/install-hangover-wine.sh "$installer"
-          {
-            echo 'format=1'
-            echo "release_tag=$release_tag"
-            echo "revision=run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            echo "hangover_repo=$HANGOVER_REPO"
-            echo "hangover_ref=$HANGOVER_REF"
-            echo "hangover_commit=$HANGOVER_COMMIT"
-            echo "hangover_version=$HANGOVER_VERSION"
-            echo "deb_version=$DEB_VERSION"
-            echo "rpm_version=$RPM_VERSION"
-            echo "arch_version=$ARCH_VERSION"
-            echo "droidspaces_revision=$DROIDSPACES_REVISION"
-            echo "dxvk_repo=$DXVK_REPO"
-            echo "dxvk_commit=$DXVK_COMMIT"
-            for target in "${targets[@]}"; do
-              [ -n "${assets[$target]:-}" ] || continue
-              echo "$target=${assets[$target]}"
-              echo "${target}_sha256=${sha256s[$target]}"
-              echo "${target}_build_time=${build_times[$target]}"
-              echo "${target}_source=${sources[$target]}"
-              for key in "${meta_fields[@]}"; do
-                [ "$key" = build_time ] && continue
-                echo "${target}_${key}=${meta["$target:$key"]}"
-              done
-            done
-          } > "$manifest"
-
-          join_labels() {
-            local target result=''
-            for target in "$@"; do
-              [ -n "$result" ] && result+=', '
-              result+="$(target_label "$target")"
-            done
-            printf '%s' "${result:-无}"
-          }
-
-          release_notes="$(cat <<EOF
-          自动构建的 ARM64 Hangover Wine 软件包。
-
-          - Hangover 版本：\`$HANGOVER_VERSION\`
-          - Hangover 提交：\`$HANGOVER_COMMIT\`
-          - 本次新构建：$(join_labels "${updated_targets[@]}")
-          - 沿用上一版发布：$(join_labels "${reused_targets[@]}")
-          - 当前尚未提供：$(join_labels "${unavailable_targets[@]}")
-          内置 DXVK：ARM64EC DLL 自动安装到 Wine 前缀的 system32，x32 DLL 自动安装到 syswow64，并默认启用 native 覆盖。
-          每个压缩包只包含一个发行版的软件包。使用 \`install-hangover-wine.sh\` 自动选择、校验，并通过 APT、DNF 或 Pacman 安装匹配的软件包。
-          EOF
-          )"
-
-          delete_stale_target_assets() {
-            local target="$1" keep="$2" suffix name id digest
-            suffix="$(asset_suffix "$target")"
-            release_rows="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag" \
-              --jq '.assets[] | [.name, .id, (.digest // "")] | @tsv')"
-            while IFS=$'\t' read -r name id digest; do
-              case "$name" in
-                "hangover-wine-${target}-"*"${suffix}")
-                  if [ "$name" != "$keep" ]; then
-                    gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
-                  fi
-                  ;;
-              esac
-            done <<< "$release_rows"
-          }
-
-          ensure_release_tag() {
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" >/dev/null 2>&1; then
-              return 0
-            fi
-            if gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f "ref=refs/tags/$release_tag" -f "sha=$GITHUB_SHA" >/dev/null 2>&1; then
-              return 0
-            fi
-            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" >/dev/null 2>&1
-          }
-
-          # All validation and checks above this point are side-effect free.
-          ensure_release_tag
-
-          if [ "$release_exists" = true ]; then
-            if [ "${#updated_targets[@]}" -gt 0 ]; then
-              uploads=()
-              for target in "${updated_targets[@]}"; do
-                uploads+=("$release_dir/${assets[$target]}")
-              done
-              gh release upload "$release_tag" "${uploads[@]}" \
-                --repo "$GITHUB_REPOSITORY" --clobber
-            fi
-            gh release upload "$release_tag" "$installer" \
-              --repo "$GITHUB_REPOSITORY" --clobber
-            # 最后上传清单，确保它不会引用尚未上传的软件包资产。
-            gh release upload "$release_tag" "$manifest" \
-              --repo "$GITHUB_REPOSITORY" --clobber
-            for target in "${updated_targets[@]}"; do
-              delete_stale_target_assets "$target" "${assets[$target]}"
-            done
-            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
-              --title 'Hangover Wine ARM64 预编译包' \
-              --notes "$release_notes" --draft=false --latest=false
-          else
-            gh release create "$release_tag" "$release_dir"/* \
-              --repo "$GITHUB_REPOSITORY" --draft --latest=false \
-              --title 'Hangover Wine ARM64 预编译包' \
-              --notes "$release_notes"
-            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
-              --draft=false --latest=false
-          fi
-
-          echo "已更新 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$release_tag"
-
-      - name: 同步到 CNB 国内镜像
-        if: ${{ inputs.publish_cnb }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-          CNB_REPO: ${{ vars.CNB_REPO }}
-        run: bash scripts/publish-cnb-release.sh hangover-wine-packages
