@@ -895,6 +895,19 @@ install_arch_packages() {
 record_version_state() {
     ds_operation_phase verify
     local version="$1" state_file="$COMPONENT_STATE_DIR/$STATE_NAME.version" temp
+    local commit_file="$COMPONENT_STATE_DIR/$STATE_NAME.source-commit"
+    local info="$PACKAGE_DIR/.$STATE_NAME-build-info" commit
+    # Use the installed archive, including when sudo resumed a prepared install.
+    rm -f -- "$commit_file"
+    if [[ -f "$info" && ! -L "$info" ]] &&
+        commit="$(awk -F= '$1 == "source_commit" {print $2}' "$info")" &&
+        [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+        mkdir -p -- "$COMPONENT_STATE_DIR"
+        temp="$(mktemp "$commit_file.tmp.XXXXXXXX")"
+        printf '%s\n' "$commit" > "$temp"
+        chmod 0644 "$temp"
+        mv -f -- "$temp" "$commit_file"
+    fi
     [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}$ ]] || return 0
     mkdir -p -- "$COMPONENT_STATE_DIR" || return 0
     temp="$(mktemp "$state_file.tmp.XXXXXXXX")" || return 0
@@ -937,7 +950,8 @@ uninstall_zygone_compositor() {
             fi
             ;;
     esac
-    rm -f -- "$COMPONENT_STATE_DIR/$STATE_NAME.version" "$COMPONENT_STATE_DIR/$STATE_NAME.packages.tsv"
+    rm -f -- "$COMPONENT_STATE_DIR/$STATE_NAME.version" "$COMPONENT_STATE_DIR/$STATE_NAME.packages.tsv" \
+        "$COMPONENT_STATE_DIR/$STATE_NAME.source-commit"
     log "Zygone ${COMPOSITOR_LABEL}（${EXPECTED_PACKAGE}）已卸载，系统 Xwayland 保持不变。" \
         "Zygone ${COMPOSITOR_LABEL} (${EXPECTED_PACKAGE}) was uninstalled; system Xwayland was left untouched."
 }
@@ -954,6 +968,7 @@ main() {
         require_root "$@"
         ds_operation_begin "$STATE_NAME"
         ds_operation_snapshot_installer_config
+        ds_operation_backup "$COMPONENT_STATE_DIR/$STATE_NAME.source-commit"
         uninstall_zygone_compositor
         return 0
     fi
@@ -969,6 +984,7 @@ main() {
     require_root "$@"
     ds_operation_begin "$STATE_NAME"
     ds_operation_snapshot_installer_config
+    ds_operation_backup "$COMPONENT_STATE_DIR/$STATE_NAME.source-commit"
 
     case "$PACKAGE_TYPE" in
         deb) install_deb_packages ;;

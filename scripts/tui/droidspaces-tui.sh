@@ -12,7 +12,7 @@ fi
 source "$DS_OPERATION_LIB_DIR/operation-common.sh"
 # END DROIDSPACES SOURCE operation-common
 
-readonly TUI_VERSION="1.8"
+readonly TUI_VERSION="1.9"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
 readonly DESKTOP_CONFIG="${DROIDSPACES_DESKTOP_CONFIG:-/etc/droidspaces-desktop.conf}"
@@ -88,10 +88,12 @@ UI_CHAR_WIDTH=1
 UI_TEXT_WIDTH=0
 UI_ERASE=""
 
-readonly -a COMPONENT_NAMES=(mesa hangover fonts mission-center kde gnome niri hyprland mango denial anland-next)
+readonly -a COMPONENT_NAMES=(mesa hangover fonts mission-center kde gnome niri hyprland mango denial anland-next
+    zygone-kde zygone-gnome zygone-niri zygone-hyprland zygone-mango zygone-denial)
 readonly -a SPINNER_FRAMES=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
 declare -A COMPONENT_CURRENT_VERSIONS=()
 declare -A COMPONENT_UPSTREAM_VERSIONS=()
+declare -A COMPONENT_UPSTREAM_COMMITS=()
 declare -A COMPONENT_VERSION_PIDS=()
 declare -A COMPONENT_INSTALLED=()
 declare -A COMPONENT_QUERY_STATUS=()
@@ -373,9 +375,14 @@ detect_desktop_component() {
             fi
         fi
         if [[ "$DISPLAY_BACKEND" == zygone-wayland ]]; then
-            DESKTOP_COMPONENT=""
-            DESKTOP_COMPONENT_MODE="zygone"
-            DESKTOP_COMPONENT_LABEL="Zygone ($(desktop_profile_label "$DESKTOP_PROFILE"))"
+            DESKTOP_COMPONENT_LABEL="Zygone $(desktop_profile_label "$DESKTOP_PROFILE")"
+            DESKTOP_COMPONENT="zygone-${DESKTOP_PROFILE%-mobile}"
+            if component_supported "$DESKTOP_COMPONENT"; then
+                DESKTOP_COMPONENT_MODE="direct"
+            else
+                DESKTOP_COMPONENT=""
+                DESKTOP_COMPONENT_MODE="zygone-control"
+            fi
         elif [[ "$DISPLAY_BACKEND" == x11 ]]; then
             DESKTOP_COMPONENT=""
             DESKTOP_COMPONENT_LABEL=""
@@ -565,6 +572,13 @@ run_locked_system_tool() (
     local tool="$1" status=0 script_path expected_sha actual_sha root_info root_source root_fstype root_options path
     shift
     case "$tool" in
+        zygone-system)
+            [[ $# == 2 && ( "$2" == install || "$2" == refresh ) ]] || exit 2
+            zygone_system_package "$1" >/dev/null || exit 2
+            ds_operation_begin "$1" || exit $?
+            ds_operation_phase packages || exit $?
+            update_zygone_system_package "$1" "$2" || exit $?
+            ;;
         cache)
             [[ $# == 1 && ( "$1" == manifest || "$1" == all ) ]] || exit 2
             ds_operation_begin cache-cleanup || exit $?
@@ -867,7 +881,7 @@ installer_names() {
         niri) printf '%s\n%s\n' "install-anland-niri.sh" "install-anland-niri" ;;
         hyprland|mango|denial) printf '%s\n%s\n' "install-anland-$1.sh" "install-anland-$1" ;;
         anland-next) printf '%s\n%s\n' "install-anland-next.sh" "install-anland-next" ;;
-        zygone-compositor) printf '%s\n%s\n' "install-zygone-compositor.sh" "install-zygone-compositor" ;;
+        zygone-niri|zygone-hyprland|zygone-mango|zygone-denial) printf '%s\n%s\n' "install-zygone-compositor.sh" "install-zygone-compositor" ;;
         *) return 1 ;;
     esac
 }
@@ -914,6 +928,8 @@ component_supported() {
     is_arm64 || return 1
 
     case "$component" in
+        zygone-*) zygone_compositor_prebuilt_supported "${component#zygone-}" ||
+            zygone_system_package "$component" >/dev/null ;;
         mesa|hangover)
             if [[ "$component" == "mesa" ]]; then
                 supports_common_packages
@@ -1039,6 +1055,9 @@ detected_component_package_version() {
         mango)
             version="$(installed_package_version mango-anland)" || true
             ;;
+        zygone-*)
+            version="$(installed_package_version "$component")" || true
+            ;;
         denial)
             version="$(installed_package_version denial)" || true
             ;;
@@ -1132,6 +1151,10 @@ print_component_diagnostics() {
             printf '{"component":"%s","installed":%s,"current":' "$component" "${COMPONENT_INSTALLED[$component]:-false}"
             json_string "${COMPONENT_CURRENT_VERSIONS[$component]:-}"
             printf ',"available":'; json_string "${COMPONENT_UPSTREAM_VERSIONS[$component]:-}"
+            local package
+            if package="$(zygone_system_package "$component")"; then
+                printf ',"system_package":'; json_string "$package"
+            fi
             printf ',"query_status":'; json_string "${COMPONENT_QUERY_STATUS[$component]:-unknown}"
             printf ',"reason":'; json_string "${COMPONENT_QUERY_REASON[$component]:-}"
             printf ',"comparison":"%s","record_drift":%s,"checked_at":%s}' \
@@ -1158,6 +1181,11 @@ detect_current_component_version() {
     # only when it agrees with the package actually installed.
     local component="$1" version="" stored=""
     if version="$(detected_component_package_version "$component")"; then
+        # The Zygone .version file contains the project version only.
+        if [[ "$component" == zygone-* ]]; then
+            printf '%s' "$version"
+            return
+        fi
         local record_status="${2:-}"
         [[ -n "$record_status" ]] || record_status="$(component_record_status "$component")"
         if stored="$(stored_component_version "$component")" && \
@@ -1188,7 +1216,7 @@ managed_component_installed() {
                 *) return 1 ;;
             esac
             ;;
-        hangover|fonts|mission-center|niri|mango|denial|anland-next)
+        hangover|fonts|mission-center|niri|mango|denial|anland-next|zygone-*)
             # These components use dedicated package names (or a managed font directory).
             return 0
             ;;
@@ -1234,7 +1262,7 @@ component_version_equivalent() {
     current="${current#*:}"
     case "$component" in
         hangover) [[ "$current" == "$upstream"~* || "$current" == "$upstream"-[0-9]* ]] ;;
-        fonts|niri|hyprland|mango|denial)
+        fonts|niri|hyprland|mango|denial|zygone-*)
             [[ "$current" == "$upstream" || "$current" == "$upstream"-* || "$current" == "$upstream"+* ]] ;;
         mesa|kde|gnome|anland-next|mission-center) [[ "$current" == "$upstream" || "$current" == "$upstream"-* ]] ;;
         *) return 1 ;;
@@ -1249,9 +1277,33 @@ component_version_comparison() {
     local component="$1" current="${COMPONENT_CURRENT_VERSIONS[$1]:-}" upstream="${COMPONENT_UPSTREAM_VERSIONS[$1]:-}"
     valid_component_version "$current" && valid_component_version "$upstream" || { printf unknown; return; }
     [[ "$current" != unknown && "$current" != hidden && "$upstream" != pending ]] || { printf unknown; return; }
-    if component_versions_match "$component"; then printf equal; return; fi
+    local native=false
+    if zygone_system_package "$component" >/dev/null; then
+        native=true
+        if [[ "$current" == "$upstream" ]]; then printf equal; return; fi
+    elif component_versions_match "$component"; then
+        if [[ "$component" == zygone-* ]]; then
+            local commit_file="$COMPONENT_STATE_DIR/$component.source-commit" installed_commit
+            if [[ "${COMPONENT_RECORD_STATUS[$component]:-}" == match &&
+                  -f "$commit_file" && ! -L "$commit_file" ]] &&
+                IFS= read -r installed_commit < "$commit_file" &&
+                [[ "$installed_commit" =~ ^[0-9a-f]{40}$ &&
+                   "${COMPONENT_UPSTREAM_COMMITS[$component]:-}" =~ ^[0-9a-f]{40}$ &&
+                   "$installed_commit" != "${COMPONENT_UPSTREAM_COMMITS[$component]}" ]]; then
+                printf changed
+                return
+            fi
+            if [[ "$current" != "$upstream" ]]; then
+                # Legacy manifests lack the package release number.
+                printf unknown
+                return
+            fi
+        fi
+        printf equal
+        return
+    fi
     # Release asset versions have no distribution epoch.
-    current="${current#*:}"; upstream="${upstream#*:}"
+    if [[ "$native" == false ]]; then current="${current#*:}"; upstream="${upstream#*:}"; fi
     [[ "$current" =~ ^[0-9] && "$upstream" =~ ^[0-9] ]] || { printf unknown; return; }
     # Use the distribution's own comparator. A missing comparator or opaque
     # release identifier gives an unknown result, never an invented update.
@@ -1260,6 +1312,7 @@ component_version_comparison() {
             if command -v dpkg >/dev/null 2>&1; then
                 if dpkg --compare-versions "$current" lt "$upstream" 2>/dev/null; then printf older; return; fi
                 if dpkg --compare-versions "$current" gt "$upstream" 2>/dev/null; then printf newer; return; fi
+                if dpkg --compare-versions "$current" eq "$upstream" 2>/dev/null; then printf equal; return; fi
             fi ;;
         arch|archarm|archlinux)
             local ordering
@@ -1269,6 +1322,14 @@ component_version_comparison() {
         fedora)
             local ordering
             ordering=""
+            if [[ "$native" == true ]]; then
+                local ce=0 ue=0
+                if [[ "$current" == *:* ]]; then ce="${current%%:*}"; current="${current#*:}"; fi
+                if [[ "$upstream" == *:* ]]; then ue="${upstream%%:*}"; upstream="${upstream#*:}"; fi
+                [[ "$ce" =~ ^[0-9]{1,10}$ && "$ue" =~ ^[0-9]{1,10}$ ]] || { printf unknown; return; }
+                if ((10#$ce < 10#$ue)); then printf older; return; fi
+                if ((10#$ce > 10#$ue)); then printf newer; return; fi
+            fi
             if command -v python3 >/dev/null 2>&1; then
                 ordering="$(python3 -c 'import rpm,sys; print(rpm.labelCompare(("0",sys.argv[1],""),("0",sys.argv[2],"")))' "$current" "$upstream" 2>/dev/null)" || ordering=""
             fi
@@ -1331,16 +1392,21 @@ component_release_parts() {
                 *) return 1 ;;
             esac
             ;;
-        niri|hyprland|mango|denial)
+        niri|hyprland|mango|denial|zygone-*)
             is_arm64 || return 1
-            tag="anland-$component-packages"
+            local package="anland-$component"
+            if [[ "$component" == zygone-* ]]; then
+                zygone_compositor_prebuilt_supported "${component#zygone-}" || return 1
+                package="$component"
+            fi
+            tag="anland-${component#zygone-}-packages"
             case "$SYSTEM_ID:$SYSTEM_VERSION" in
-                arch:*|archarm:*|archlinux:*) prefix="anland-$component-arch-"; suffix="-aarch64.tar.gz" ;;
-                debian:13*) prefix="anland-$component-debian13-"; suffix="-arm64.tar.gz" ;;
-                ubuntu:26.04*) prefix="anland-$component-ubuntu2604-"; suffix="-arm64.tar.gz" ;;
-                fedora:43*) prefix="anland-$component-fedora43-"; suffix="-aarch64.tar.gz" ;;
-                fedora:44*) prefix="anland-$component-fedora44-"; suffix="-aarch64.tar.gz" ;;
-                fedora:45*) prefix="anland-$component-fedora45-"; suffix="-aarch64.tar.gz" ;;
+                arch:*|archarm:*|archlinux:*) prefix="$package-arch-"; suffix="-aarch64.tar.gz" ;;
+                debian:13*) prefix="$package-debian13-"; suffix="-arm64.tar.gz" ;;
+                ubuntu:26.04*) prefix="$package-ubuntu2604-"; suffix="-arm64.tar.gz" ;;
+                fedora:43*) prefix="$package-fedora43-"; suffix="-aarch64.tar.gz" ;;
+                fedora:44*) prefix="$package-fedora44-"; suffix="-aarch64.tar.gz" ;;
+                fedora:45*) prefix="$package-fedora45-"; suffix="-aarch64.tar.gz" ;;
                 *) return 1 ;;
             esac
             ;;
@@ -1433,6 +1499,7 @@ component_release_manifest_name() {
         kde) printf '%s' 'anland-kde-manifest' ;;
         gnome) printf '%s' 'anland-gnome-manifest' ;;
         niri|hyprland|mango|denial) printf 'anland-%s-manifest' "$1" ;;
+        zygone-*) printf '%s-manifest' "$1" ;;
         anland-next) printf '%s' 'anland-session-manifest' ;;
         mission-center) printf '%s' 'mission-center-manifest' ;;
         *) return 1 ;;
@@ -1492,6 +1559,20 @@ parse_component_manifest_version() {
     prefix="${parts%%$'\n'*}"
     suffix="${parts#*$'\n'}"
 
+    if [[ "$component" == zygone-* ]]; then
+        local target="${prefix#"$component"-}" native
+        target="${target%-}"
+        name="$(awk -F= -v key="$target" '$1 == key {print substr($0, length(key)+2)}' "$manifest")"
+        [[ "$name" == "$prefix"*"$suffix" ]] || return 1
+        version="${name#"$prefix"}"
+        version="${version%"$suffix"}"
+        valid_component_version "$version" || return 1
+        native="$(awk -F= -v key="${target}_package_version" '$1 == key {print substr($0, length(key)+2)}' "$manifest")"
+        valid_component_version "${native:-$version}" || return 1
+        printf '%s' "${native:-$version}"
+        return
+    fi
+
     while IFS= read -r name; do
         case "$name" in
             "$prefix"*"$suffix")
@@ -1505,6 +1586,18 @@ parse_component_manifest_version() {
     done < <(component_manifest_asset_names "$manifest")
     ((count == 1)) || return 1
     printf '%s' "$selected"
+}
+
+load_zygone_commit() {
+    local component="$1" manifest="$2" parts target commit
+    [[ "$component" == zygone-* ]] || return 0
+    COMPONENT_UPSTREAM_COMMITS[$component]=""
+    parts="$(component_release_parts "$component")" || return 0
+    target="${parts#*$'\n'}"
+    target="${target%%$'\n'*}"
+    target="${target#"$component"-}"
+    commit="$(awk -F= -v key="${target%-}_source_commit" '$1 == key {print $2}' "$manifest")"
+    if [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then COMPONENT_UPSTREAM_COMMITS[$component]="$commit"; fi
 }
 
 component_download_base() {
@@ -1556,6 +1649,7 @@ load_component_cache() {
     now="$(date +%s)" || return 1
     [[ "$checked" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] && ((checked <= now)) || return 1
     COMPONENT_UPSTREAM_VERSIONS[$component]="$version"
+    load_zygone_commit "$component" "$cache"
     COMPONENT_CHECKED_AT[$component]="$checked"
     COMPONENT_QUERY_STATUS[$component]=stale
     if [[ "$COMPONENT_CACHE_TTL" =~ ^[0-9]{1,8}$ ]] && ((now - checked < COMPONENT_CACHE_TTL)); then
@@ -1575,6 +1669,15 @@ fetch_component_release_version() {
     local curl_pid curl_status http_status reason checked
     if ! component_supported "$component"; then
         write_component_result "$result_file" unsupported - unsupported_platform
+        return
+    fi
+    local package
+    if package="$(zygone_system_package "$component")"; then
+        if version="$(zygone_candidate_version "$package")" && valid_component_version "$version"; then
+            write_component_result "$result_file" ready "$version" - "$(date +%s)"
+        else
+            write_component_result "$result_file" error - system_index
+        fi
         return
     fi
     if ! command -v curl >/dev/null 2>&1; then
@@ -1645,8 +1748,7 @@ component_versions_pending() {
 component_visible() {
     case "$1" in
         mesa|hangover|fonts|mission-center) return 0 ;;
-        kde|gnome|niri|hyprland|mango|denial|anland-next)
-            [[ "$DISPLAY_BACKEND" != zygone-wayland ]] || return 1
+        kde|gnome|niri|hyprland|mango|denial|anland-next|zygone-*)
             [[ "$DESKTOP_COMPONENT_MODE" == choose || "$DESKTOP_COMPONENT" == "$1" ]] ;;
         *) return 1 ;;
     esac
@@ -1674,6 +1776,16 @@ refresh_component_local_state() {
     COMPONENT_INSTALLED[$component]=false
     COMPONENT_DRIFT[$component]=false
     COMPONENT_RECORD_STATUS[$component]=missing
+    local package
+    if package="$(zygone_system_package "$component")"; then
+        if actual="$(zygone_installed_version "$package")" && valid_component_version "$actual"; then
+            COMPONENT_INSTALLED[$component]=true
+            COMPONENT_CURRENT_VERSIONS[$component]="$actual"
+        else
+            COMPONENT_CURRENT_VERSIONS[$component]="$(msg '未安装' 'not installed')"
+        fi
+        return
+    fi
     if managed_component_installed "$component"; then
         COMPONENT_INSTALLED[$component]=true
         record_status="$(component_record_status "$component")"
@@ -1699,6 +1811,7 @@ start_component_version_checks() {
     for component in "${COMPONENT_NAMES[@]}"; do
         COMPONENT_QUERY_REASON[$component]=""
         COMPONENT_CHECKED_AT[$component]=0
+        COMPONENT_UPSTREAM_COMMITS[$component]=""
         COMPONENT_DRIFT[$component]=false
         COMPONENT_RECORD_STATUS[$component]=missing
         COMPONENT_INSTALLED[$component]=false
@@ -1717,7 +1830,9 @@ start_component_version_checks() {
             COMPONENT_QUERY_REASON[$component]=unsupported_platform
             continue
         fi
-        load_component_cache "$component" || true
+        if ! zygone_system_package "$component" >/dev/null; then
+            load_component_cache "$component" || true
+        fi
         if [[ "${COMPONENT_QUERY_STATUS[$component]}" == cached && "$FORCE_COMPONENT_REFRESH" == false ]]; then continue; fi
         if [[ -z "$COMPONENT_VERSION_WORK_DIR" ]]; then
             COMPONENT_QUERY_REASON[$component]=temporary_directory
@@ -1757,6 +1872,7 @@ poll_component_version_checks() {
             if [[ "$status" == ready ]]; then
                 COMPONENT_UPSTREAM_VERSIONS[$component]="$version"
                 COMPONENT_CHECKED_AT[$component]="$checked"
+                load_zygone_commit "$component" "$COMPONENT_VERSION_WORK_DIR/$component.manifest"
                 COMPONENT_QUERY_STATUS[$component]=ready
             elif [[ "${COMPONENT_CHECKED_AT[$component]:-0}" != 0 ]]; then
                 COMPONENT_QUERY_STATUS[$component]=stale
@@ -1810,6 +1926,7 @@ component_query_reason_display() {
         dns) msg 'DNS 解析失败' 'DNS lookup failed' ;;
         connection) msg '连接失败' 'Connection failed' ;;
         tls) msg 'TLS 校验失败' 'TLS verification failed' ;;
+        system_index) msg '软件源索引不可用或没有候选包' 'Repository index or candidate unavailable' ;;
         missing_curl) msg '缺少 curl' 'curl is missing' ;;
         unsupported_platform) msg '不支持此系统/架构' 'Unsupported system/architecture' ;;
         http_*) printf 'HTTP %s' "${reason#http_}" ;;
@@ -1855,6 +1972,7 @@ component_status_display() {
         comparison="$(component_version_comparison "$component")"
         case "$comparison" in
             equal) printf '%b%s%b' "$COLOR_GREEN" "$(msg '当前已是最新版本' 'up to date')" "$COLOR_RESET" ;;
+            changed) printf '%b%s%b' "$COLOR_YELLOW" "$(msg '同版本源码有更新' 'source revision changed')" "$COLOR_RESET" ;;
             older) printf '%b%s%b' "$COLOR_YELLOW" "$(msg '检测到更新' 'update available')" "$COLOR_RESET" ;;
             newer) printf '%b%s%b' "$COLOR_CYAN" "$(msg '本地版本较新' 'local version is newer')" "$COLOR_RESET" ;;
             *) printf '%b%s%b' "$COLOR_YELLOW" "$(msg '版本未知/无法比较' 'unknown / incomparable version')" "$COLOR_RESET" ;;
@@ -1864,7 +1982,7 @@ component_status_display() {
 
 desktop_selection_status_display() {
     local component first="" status
-    for component in kde gnome niri hyprland mango denial anland-next; do
+    for component in kde gnome niri hyprland mango denial anland-next zygone-kde zygone-gnome zygone-niri zygone-hyprland zygone-mango zygone-denial; do
         [[ "${COMPONENT_INSTALLED[$component]:-false}" == true ]] || continue
         [[ -n "$first" ]] || first="$component"
         status="$(component_version_comparison "$component")"
@@ -1896,6 +2014,16 @@ confirm_run() {
         y|yes|1|是) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+invoke_component_installer() {
+    local component="$1" installer="$2"
+    shift 2
+    # Zygone uses one installer for all four compositors.
+    if [[ "$component" == zygone-* ]]; then
+        set -- "${component#zygone-}" "$@"
+    fi
+    "$installer" "$@"
 }
 
 run_component() {
@@ -1949,7 +2077,7 @@ run_component() {
     printf '\n%b%s%b\n\n' "$COLOR_BLUE" \
         "$(msg '安装器开始运行。' 'Starting installer.')" "$COLOR_RESET"
     COMPONENT_REFRESH_REQUIRED=true
-    if "$installer" "${source_argument[@]}" "$@"; then
+    if invoke_component_installer "$component" "$installer" "${source_argument[@]}" "$@"; then
         status=0
     else
         status=$?
@@ -1991,7 +2119,7 @@ run_component_uninstall() {
     confirm_run "$(msg "卸载 $label" "uninstall $label")" || return
     printf '\n'
     COMPONENT_REFRESH_REQUIRED=true
-    if "$installer" --uninstall; then
+    if invoke_component_installer "$component" "$installer" --uninstall; then
         status=0
     else
         status=$?
@@ -2019,121 +2147,120 @@ zygone_compositor_prebuilt_supported() {
     esac
 }
 
-zygone_compositor_status_display() {
-    local compositor="$1" pkg="zygone-$1" version=""
-    if ! zygone_compositor_prebuilt_supported "$compositor"; then
-        case "$compositor:$SYSTEM_ID" in
-            niri:fedora|niri:arch|niri:archarm|niri:archlinux|hyprland:debian|hyprland:ubuntu|hyprland:arch|hyprland:archarm|hyprland:archlinux)
-                printf '%b%s%b' "$COLOR_DIM" "$(msg '由发行版官方源提供' 'provided by official repos')" "$COLOR_RESET"
-                return
-                ;;
-            *)
-                printf '%b%s%b' "$COLOR_DIM" "$(msg '不支持' 'unsupported')" "$COLOR_RESET"
-                return
-                ;;
-        esac
-    fi
-    if version="$(stored_component_version "$pkg" 2>/dev/null)" || \
-       version="$(installed_package_version "$pkg" 2>/dev/null)"; then
-        printf '%b%s (%s)%b' "$COLOR_GREEN" "$(msg '已安装' 'installed')" "$version" "$COLOR_RESET"
+# Keep the package selection local and repeat it in the privileged process.
+# No package name, repository or option is accepted from remote metadata.
+zygone_system_package() {
+    [[ "$1" == zygone-* ]] || return 1
+    is_arm64 || return 1
+    case "$SYSTEM_ID:$SYSTEM_VERSION" in
+        debian:13*|ubuntu:26.04*|fedora:43*|fedora:44*|fedora:45*|arch:*|archarm:*|archlinux:*) ;;
+        *) return 1 ;;
+    esac
+    case "$1:$SYSTEM_ID" in
+        zygone-kde:debian|zygone-kde:ubuntu) printf kwin-wayland ;;
+        zygone-kde:fedora)
+            if rpm -q kwin-wayland >/dev/null 2>&1; then printf kwin-wayland; else printf kwin; fi ;;
+        zygone-kde:*) printf kwin ;;
+        zygone-gnome:debian|zygone-gnome:ubuntu) printf mutter-common ;;
+        zygone-gnome:*) printf mutter ;;
+        zygone-niri:fedora|zygone-niri:arch*) printf niri ;;
+        zygone-hyprland:debian|zygone-hyprland:ubuntu|zygone-hyprland:arch*) printf hyprland ;;
+        *) return 1 ;;
+    esac
+}
+
+zygone_installed_version() {
+    if [[ "$SYSTEM_ID" == fedora ]]; then
+        rpm -q --queryformat '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n' "$1" 2>/dev/null | sed 's/^0://'
     else
-        printf '%b%s%b' "$COLOR_DIM" "$(msg '未安装' 'not installed')" "$COLOR_RESET"
+        installed_package_version "$1"
     fi
 }
 
-run_zygone_compositor_action() {
-    local compositor="$1" action="$2" label="$3" installer status
-    local -a args=("$compositor")
+zygone_candidate_version() {
+    local package="$1"
+    local -a policy=()
+    case "$SYSTEM_ID" in
+        debian|ubuntu)
+            if [[ "$SYSTEM_ID:$package" == debian:hyprland ]]; then
+                policy=(-t trixie-backports)
+            fi
+            # APT can report only the installed version even with no lists.
+            LC_ALL=C apt-cache "${policy[@]}" policy "$package" 2>/dev/null | awk '
+                $1 == "Candidate:" { version=$2 }
+                $NF == "Packages" { indexed=1 }
+                END { if (!indexed || !version || version=="(none)") exit 1; print version }'
+            ;;
+        fedora)
+            LC_ALL=C timeout 8 dnf -q repoquery --available --arch=aarch64 --latest-limit=1 \
+                --queryformat='%{evr}\n' "$package" 2>/dev/null | sort -u
+            ;;
+        arch|archarm|archlinux)
+            LC_ALL=C pacman -Si "$package" 2>/dev/null | awk '$1=="Version" && $2==":" && !seen++ {print $3}'
+            ;;
+    esac
+}
 
-    clear_screen
-    draw_header
-    printf '\n%b%s%b\n\n' "$COLOR_BOLD" "$label" "$COLOR_RESET"
-    if ! zygone_compositor_prebuilt_supported "$compositor"; then
-        printf '%b%s%b\n' "$COLOR_YELLOW" \
-            "$(msg '当前系统不在该 Zygone 预编译合成器的目标范围内（请使用官方源或检查系统版本）。' \
-                'This system does not use the prebuilt Zygone package for this compositor (use official repos or check distro version).')" \
-            "$COLOR_RESET"
-        pause_menu
-        return
-    fi
-    if ! installer="$(resolve_installer zygone-compositor)"; then
-        printf '%b%s%b\n' "$COLOR_RED" \
-            "$(msg '找不到 install-zygone-compositor 脚本，请先更新 TUI。' 'install-zygone-compositor was not found; update the TUI first.')" \
-            "$COLOR_RESET"
-        pause_menu
-        return
-    fi
-    if [[ "$action" == uninstall ]]; then
-        args+=(--uninstall)
+update_zygone_system_package() {
+    local component="$1" action="$2" package
+    package="$(zygone_system_package "$component")" || return 2
+    local -a args=("$package")
+    case "$SYSTEM_ID" in
+        debian|ubuntu)
+            apt-get update || return 1
+            [[ "$action" == install ]] || return 0
+            case "$package" in
+                hyprland)
+                    args+=(xdg-desktop-portal-hyprland)
+                    if [[ "$SYSTEM_ID" == debian ]]; then
+                        args=(hyprland/trixie-backports xdg-desktop-portal-hyprland/trixie-backports)
+                    fi ;;
+                mutter-common) args+=(gnome-shell) ;;
+            esac
+            apt-get install --no-remove --no-install-recommends "${args[@]}"
+            ;;
+        fedora)
+            if [[ "$action" == refresh ]]; then dnf --refresh makecache; return; fi
+            [[ "$package" != niri ]] || args+=(xwayland-satellite)
+            [[ "$package" != mutter ]] || args+=(gnome-shell)
+            if rpm -q "$package" >/dev/null 2>&1; then
+                dnf --refresh upgrade "${args[@]}"
+            else
+                dnf --refresh install "${args[@]}"
+            fi
+            ;;
+        arch|archarm|archlinux)
+            [[ "$action" == install ]] || return 2
+            case "$package" in
+                niri) args+=(xwayland-satellite) ;;
+                hyprland) args+=(xdg-desktop-portal-hyprland) ;;
+                mutter) args+=(gnome-shell) ;;
+            esac
+            # Keep the sync database and installed system in step.
+            pacman -Syu --needed "${args[@]}"
+            ;;
+    esac
+}
+
+run_zygone_system_action() {
+    local component="$1" action="$2" label="$3" prompt
+    if [[ "$action" == refresh ]]; then
+        prompt="$(msg '刷新系统软件源索引' 'Refresh system repository metadata')"
+    elif [[ "$SYSTEM_ID" == arch* ]]; then
+        prompt="$(msg "安装或更新 $label 并升级整个 Arch 系统 (pacman -Syu)" "Install/update $label and upgrade all Arch packages (pacman -Syu)")"
     else
-        case "$DOWNLOAD_SOURCE" in
-            1) args+=(--1) ;;
-            2) args+=(--2) ;;
-            3) args+=(--3) ;;
-        esac
+        prompt="$(msg "通过系统软件源安装或更新 $label" "Install/update $label from system repositories")"
     fi
-    printf '%s: %s\n' "$(msg '安装器' 'Installer')" "$installer"
-    printf '%s: %s\n\n' "$(msg '下载源' 'Source')" "$(source_label)"
-    confirm_run "$label" || return
-    printf '\n'
+    confirm_run "$prompt" || return
     COMPONENT_REFRESH_REQUIRED=true
-    if "$installer" "${args[@]}"; then
-        status=0
-    else
-        status=$?
-    fi
-    printf '\n'
-    if ((status == 0)); then
-        printf '%b%s%b\n' "$COLOR_GREEN" "$(msg "$label 已完成。" "$label completed.")" "$COLOR_RESET"
-    else
-        printf '%b%s%b\n' "$COLOR_RED" "$(msg "$label 失败，退出码：$status。" "$label failed with exit code $status.")" "$COLOR_RESET"
+    if ! run_system_tool_as_root zygone-system "$component" "$action"; then
+        printf '%s\n' "$(msg '软件包管理器操作失败或已取消。' 'Package manager failed or was cancelled.')" >&2
     fi
     pause_menu
 }
 
-zygone_compositor_menu() {
-    local choice sub_choice
-    while :; do
-        clear_screen
-        draw_header "$(msg 'Zygone 原版合成器' 'Zygone compositors')"
-        ui_blank
-        ui_group "$(msg 'Zygone 预编译合成器（不替换系统 Xwayland）' 'Zygone prebuilt compositors (stock Xwayland preserved)')"
-        ui_status_row 1 'Zygone Niri (Ubuntu 26.04 / Debian 13)' "$(zygone_compositor_status_display niri)"
-        ui_status_row 2 'Zygone Hyprland (Fedora 43/44/45)' "$(zygone_compositor_status_display hyprland)"
-        ui_status_row 3 'Zygone Mango (全 6 发行版 / All 6 distros)' "$(zygone_compositor_status_display mango)"
-        ui_status_row 4 'Zygone Denial (全 6 发行版 / All 6 distros)' "$(zygone_compositor_status_display denial)"
-        ui_blank
-        ui_footer 0 "$(msg '返回' 'Back')"
-        printf '  %b›%b %s: ' "$COLOR_CYAN" "$COLOR_RESET" "$(msg '请选择' 'Select')"
-        IFS= read -r choice || return
-        local selected="" selected_label=""
-        case "${choice,,}" in
-            1) selected="niri"; selected_label="Zygone Niri" ;;
-            2) selected="hyprland"; selected_label="Zygone Hyprland" ;;
-            3) selected="mango"; selected_label="Zygone Mango" ;;
-            4) selected="denial"; selected_label="Zygone Denial" ;;
-            0|q) return ;;
-            *) continue ;;
-        esac
-        clear_screen
-        draw_header "$selected_label"
-        ui_blank
-        ui_key_value "$(msg '状态' 'Status')" "$(zygone_compositor_status_display "$selected")"
-        ui_blank
-        ui_action 1 "$(msg "更新/安装 $selected_label" "Update/install $selected_label")"
-        ui_action 2 "$(msg "卸载 $selected_label" "Uninstall $selected_label")" '' "$COLOR_RED"
-        ui_footer 0 "$(msg '返回' 'Back')"
-        printf '  %b›%b %s: ' "$COLOR_CYAN" "$COLOR_RESET" "$(msg '请选择' 'Select')"
-        IFS= read -r sub_choice || continue
-        case "${sub_choice,,}" in
-            1) run_zygone_compositor_action "$selected" install "$(msg "安装/更新 $selected_label" "Install/update $selected_label")" ;;
-            2) run_zygone_compositor_action "$selected" uninstall "$(msg "卸载 $selected_label" "Uninstall $selected_label")" ;;
-        esac
-    done
-}
-
 desktop_component_selection_menu() {
-    local choice read_status
+    local choice read_status selected
     begin_dynamic_menu
     while :; do
         poll_component_version_checks
@@ -2154,7 +2281,12 @@ desktop_component_selection_menu() {
             ui_blank
             ui_group "$(msg 'Zygone 桌面与原版合成器' 'Zygone desktop & vanilla compositors')"
             ui_status_row "8" "$(msg 'Zygone 控制与双模式切换' 'Zygone control & backend switch')" "$(zygone_status_display)"
-            ui_action "9" "$(msg 'Zygone 原版合成器预编译包' 'Zygone prebuilt compositors')" 'Niri / Hyprland / Mango / Denial'
+            print_component_status "9" "Zygone Niri" "zygone-niri"
+            print_component_status "10" "Zygone Hyprland" "zygone-hyprland"
+            print_component_status "11" "Zygone Mango" "zygone-mango"
+            print_component_status "12" "Zygone Denial" "zygone-denial"
+            print_component_status "13" "Zygone KDE (KWin)" "zygone-kde"
+            print_component_status "14" "Zygone GNOME (Mutter)" "zygone-gnome"
             ui_blank
             ui_footer 0 "$(msg '返回' 'Back')"
         fi
@@ -2204,9 +2336,18 @@ desktop_component_selection_menu() {
                 COMPONENT_REFRESH_REQUIRED=true
                 return
                 ;;
-            9)
+            9|10|11|12|13|14)
+                case "$choice" in
+                    9) selected=niri ;;
+                    10) selected=hyprland ;;
+                    11) selected=mango ;;
+                    12) selected=denial ;;
+                    13) selected=kde ;;
+                    14) selected=gnome ;;
+                esac
+                component_supported "zygone-$selected" || continue
                 restore_dynamic_menu_echo
-                zygone_compositor_menu
+                component_menu "zygone-$selected" "Zygone $(desktop_profile_label "$selected")"
                 return
                 ;;
             0|q)
@@ -2385,6 +2526,22 @@ draw_component_menu_content() {
     ui_blank
     ui_key_value "$(msg '状态' 'Status')" "$(component_status_display "$component")"
     ui_key_value "$(msg '当前版本' 'Installed')" "${COMPONENT_CURRENT_VERSIONS[$component]}"
+    local package
+    if package="$(zygone_system_package "$component")"; then
+        ui_key_value "$(msg '系统软件包' 'System package')" "$package"
+        ui_key_value "$(msg '候选版本' 'Candidate')" "$(component_upstream_display "$component")"
+        ui_blank
+        ui_group "$(msg '管理' 'Manage')"
+        if [[ "$SYSTEM_ID" == arch* ]]; then
+            ui_action 1 "$(msg '安装/更新并升级整个系统 (pacman -Syu)' 'Install/update with full system upgrade (pacman -Syu)')"
+        else
+            ui_action 1 "$(msg '更新/安装' 'Update/install')"
+            ui_action R "$(msg '刷新系统软件源索引' 'Refresh system repository metadata')"
+        fi
+        ui_action F "$(msg '重新查询软件源索引' 'Recheck repository index')"
+        ui_footer 0 "$(msg '返回' 'Back')"
+        return
+    fi
     ui_key_value "$(msg '上游版本' 'Available')" "$(component_upstream_display "$component")"
     if [[ "$component" == mesa ]]; then
         ui_blank
@@ -2416,7 +2573,7 @@ draw_main_menu_content() {
     ui_blank
     ui_group "$(msg '图形与桌面' 'Graphics & desktop')"
     print_component_status 1 'Mesa + VA-API' mesa
-    if [[ "$DESKTOP_COMPONENT_MODE" == zygone ]]; then
+    if [[ "$DESKTOP_COMPONENT_MODE" == zygone-control ]]; then
         ui_status_row 2 "$DESKTOP_COMPONENT_LABEL" "$(zygone_status_display)"
     elif [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then
         print_component_status 2 "$DESKTOP_COMPONENT_LABEL" "$DESKTOP_COMPONENT"
@@ -2435,7 +2592,7 @@ draw_main_menu_content() {
     ui_action_pair S "$(msg '软件源设置' 'Source settings')" C "$(msg '清理下载缓存' 'Clean download cache')"
     ui_action_pair R "$(msg '回收镜像空间' 'Reclaim image space')" U "$(msg '检查与安装更新' 'Check & install updates')"
     ui_action_pair F "$(msg '刷新组件状态' 'Refresh component status')" A "$(msg '关于与支持范围' 'About & support')"
-    if [[ "$DISPLAY_BACKEND" != zygone-wayland && "$ZYGONE_AVAILABLE" == true ]]; then
+    if [[ "$DISPLAY_BACKEND" == zygone-wayland || "$ZYGONE_AVAILABLE" == true ]]; then
         ui_action_pair B "$(msg '切换显示模式' 'Display backend')" Z "$(msg 'Zygone 控制' 'Zygone control')"
     else
         ui_action B "$(msg '切换显示模式' 'Display backend')" "$(msg 'Anland ↔ Zygone 双向切换' 'Switch Anland ↔ Zygone')"
@@ -2500,10 +2657,22 @@ component_menu() {
         case "${choice,,}" in
             1)
                 restore_dynamic_menu_echo
-                run_component "$component" "$label"
+                if zygone_system_package "$component" >/dev/null; then
+                    run_zygone_system_action "$component" install "$label"
+                else
+                    run_component "$component" "$label"
+                fi
                 return
                 ;;
+            r)
+                if [[ "$SYSTEM_ID" != arch* ]] && zygone_system_package "$component" >/dev/null; then
+                    restore_dynamic_menu_echo
+                    run_zygone_system_action "$component" refresh "$label"
+                    return
+                fi
+                ;;
             2)
+                if zygone_system_package "$component" >/dev/null; then continue; fi
                 restore_dynamic_menu_echo
                 run_component_uninstall "$component" "$label"
                 return
@@ -3187,8 +3356,8 @@ show_about() {
         'Mission Center（容器与移动端 SoC 硬件适配版）支持 Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45 与 Arch Linux ARM（ARM64）。' \
         'Mission Center (container & mobile SoC edition) supports Debian 13, Ubuntu 25.10/26.04, Fedora 43/44/45, and Arch Linux ARM on ARM64.')"
     printf '\n%s\n' "$(msg \
-        '桌面入口根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Zygone 后端进入 Zygone 实时控制与体检工具，Anland 后端进入对应组件维护；未配置桌面时可统一选择 Anland 或 Zygone 组件。' \
-        'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: Zygone backend opens Zygone live control & diagnostics, Anland backend manages Anland packages, and unconfigured profiles open the unified Anland/Zygone selector.')"
+        '桌面入口根据 /etc/droidspaces-desktop.conf 中的 DESKTOP 与 DISPLAY_BACKEND 字段自动适配：Anland 和 Zygone 均进入对应组件维护，按 Z 打开 Zygone 控制与体检；未配置桌面时可统一选择 Anland 或 Zygone 组件。' \
+        'The desktop entry adapts to DESKTOP and DISPLAY_BACKEND in /etc/droidspaces-desktop.conf: both backends manage their desktop components, Z opens Zygone control and diagnostics, and unconfigured profiles open the unified Anland/Zygone selector.')"
     printf '\n%s\n' "$(msg \
         'Zygone 与 Anland ↔ Zygone 双模式切换支持范围（均要求 ARM64）：KDE、KDE mobile、GNOME、Niri、Hyprland、Mango、Denial 均完整支持 Debian 13、Ubuntu 26.04、Fedora 43/44/45 与 Arch Linux ARM。' \
         'Zygone and Anland ↔ Zygone switching support (ARM64): KDE, KDE mobile, GNOME, Niri, Hyprland, Mango, and Denial are all supported across Debian 13, Ubuntu 26.04, Fedora 43/44/45, and Arch Linux ARM.')"
@@ -3225,7 +3394,7 @@ main_menu() {
         case "${choice,,}" in
             1) component_menu "mesa" "Mesa + VA-API" ;;
             2)
-                if [[ "$DESKTOP_COMPONENT_MODE" == zygone ]]; then
+                if [[ "$DESKTOP_COMPONENT_MODE" == zygone-control ]]; then
                     zygone_helper || pause_menu
                     COMPONENT_REFRESH_REQUIRED=true
                 elif [[ "$DESKTOP_COMPONENT_MODE" == direct ]]; then

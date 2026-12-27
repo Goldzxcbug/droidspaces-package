@@ -34,12 +34,12 @@ droidspaces-tui --json
 | 入口 | 操作 |
 | --- | --- |
 | `[1] Mesa + VA-API` | 安装、切换或卸载 Mesa，配置 OpenGL/Vulkan 与 Zygone Mesa 兼容选项，管理视频驱动。 |
-| `[2] 桌面组件与会话` | `anland-wayland` 下管理当前桌面的 Anland 组件；`zygone-wayland` 下直接打开 `droidspaces-zygone` 实时控制与体检界面；未指定桌面时可统一选择 Anland 桌面组件、Zygone 控制与双模式切换，或 Zygone 预编译合成器（Niri / Hyprland / Mango / Denial）。 |
+| `[2] 桌面组件与会话` | 显示 Anland 或 Zygone 当前桌面的更新状态。按 `1` 更新或安装、`F` 重新查询。仓库预编译包另有 `2` 卸载。未指定桌面时，可在同一页选择两种后端的组件。 |
 | `[3] Hangover Wine` | 管理 Hangover Wine。 |
 | `[4] Wine 字体` | 管理 Wine 字体包。 |
 | `[5] Mission Center` | 安装、更新或卸载 Mission Center 系统监控器（Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM）。 |
 | `B` | 切换显示模式（`Anland Wayland ↔ Zygone Wayland` 双向切换）。 |
-| `Z` | 非 Zygone 后端下检测到 `/run/zygone` 已挂载时，打开 Zygone 控制与体检界面。 |
+| `Z` | 使用 Zygone 后端或检测到 `/run/zygone` 已挂载时，打开 Zygone 控制与体检界面。 |
 | `F` | 强制刷新组件状态。 |
 | `C` | 清理 Hangover Release 清单或下载缓存。 |
 | `U` | 检查更新，更新 TUI、受管安装脚本或全部。 |
@@ -47,6 +47,14 @@ droidspaces-tui --json
 首次运行时，中文环境默认使用 CNB，其他语言默认使用 GitHub。下载源可选自动测速、GitHub、`gh-proxy.com` 或 CNB，偏好保存在当前用户配置目录。GitHub/代理下载按 Release API 和发布清单校验附件；CNB 下载按同一 Release 的清单校验 SHA-256 和大小，Next session 使用 `SHA256SUMS`。缺少摘要的旧组件清单会给出提示，并继续检查归档结构和包元数据。
 
 主菜单区分未安装、已是最新、可更新、本地较新、版本未知和安装记录漂移。安装状态以实际包数据库为准；单独残留的版本或锁定记录不表示已安装。后台版本查询上限为 10 秒，HTTP、网络、清单和缺少工具等错误分别显示。
+
+Zygone 预编译包按当前发行版读取 `zygone-<合成器>-manifest`，与 Anland 分开查询。`--status` 和 `--json` 也会显示对应组件。比较使用含修订号的原生包版本，例如 `0.7.10+zygone1` 到 `0.7.10+zygone2`。包版本相同时，如果安装器记录的源码提交与清单不同，会显示“同版本源码有更新”（`comparison=changed`）。旧清单若只提供相同的项目版本，无法判定包修订号时显示版本未知。
+
+Zygone 的 KDE/KDE Mobile（KWin）、GNOME（Mutter）、Fedora 和 Arch 的 Niri，以及 Debian、Ubuntu 和 Arch 的 Hyprland 直接查询系统包管理器。详情页显示实际包名和软件源索引中的候选版本。`--json` 中的 `system_package` 标明查询的包。Debian 13 的 Hyprland 沿用切换工具配置的 trixie-backports。
+
+- APT 和 DNF 页面可按 `R` 刷新软件源索引。按 `1` 会先刷新再安装或更新。后台检查不需要 sudo。
+- Arch 读取本地同步数据库，索引过旧可能遗漏新版本。按 `1` 会在确认后运行 `pacman -Syu --needed`，同时升级整个系统。
+- 系统包操作使用当前发行版配置的软件源，不受 GitHub、代理或 CNB 下载源选择影响。TUI 不提供系统桌面卸载。
 
 查询缓存按来源和平台保存，过期后后台刷新；离线时显示历史结果及检查时间。安装器另行校验下载内容。启动、切换下载源、执行安装或卸载后会刷新状态；进入和返回菜单沿用当前结果。
 

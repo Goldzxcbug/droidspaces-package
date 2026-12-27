@@ -76,6 +76,24 @@ def asset_pattern(compositor: str, target: str) -> str:
     return f"zygone-{compositor}-{target}-*-{arch_for_target(target)}.tar.gz"
 
 
+def native_package_version(archive: tarfile.TarFile, compositor: str, target: str) -> str:
+    """Read the distribution revision from the single native package filename."""
+    root = f"zygone-{compositor}-packages/{target}/zygone-{compositor}"
+    if target in {"ubuntu2604", "debian13"}:
+        pattern = rf"{root}_(.+)_arm64\.deb"
+    elif target == "arch":
+        pattern = rf"{root}-(.+)-aarch64\.pkg\.tar\.[a-z0-9]+"
+    else:
+        pattern = rf"{root}-(.+)\.aarch64\.rpm"
+    versions = [
+        match[1] for entry in archive.getmembers()
+        if entry.isfile() and (match := re.fullmatch(pattern, entry.name))
+    ]
+    if len(versions) != 1 or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}", versions[0]):
+        return ""
+    return versions[0]
+
+
 def read_archive_metadata(
     path: Path, compositor: str, target: str, required: bool
 ) -> dict[str, str]:
@@ -93,6 +111,7 @@ def read_archive_metadata(
                 for line in stream.read().decode("utf-8").splitlines()
                 if "=" in line
             )
+            records["package_version"] = native_package_version(archive, compositor, target)
     except (KeyError, tarfile.TarError, UnicodeError, ValueError):
         if required:
             fail(f"New archive lacks valid build metadata: {path.name}")
@@ -107,6 +126,7 @@ def read_archive_metadata(
         fail(f"Archive metadata mismatch: {path.name}")
     if required and (
         not records.get("version")
+        or not records.get("package_version")
         or not records.get("build_time")
         or not records.get("source_commit")
     ):
@@ -227,6 +247,8 @@ def release_packages() -> None:
                     and info[target].get("source_commit") == "unknown"
                 ):
                     info[target]["source_commit"] = manifest[f"{target}_source_commit"]
+                if not info[target].get("package_version"):
+                    info[target]["package_version"] = manifest.get(f"{target}_package_version", "")
                 assets[target] = asset
                 reused.append(target)
 
@@ -253,6 +275,8 @@ def release_packages() -> None:
                     f"{target}_source_commit={info[target].get('source_commit', 'unknown')}",
                 ]
             )
+            if package_version := info[target].get("package_version"):
+                records.append(f"{target}_package_version={package_version}")
     (release_dir / manifest_name).write_text("\n".join(records) + "\n", encoding="utf-8")
 
     files = [assets[target] for target in targets if target in assets] + [manifest_name]
