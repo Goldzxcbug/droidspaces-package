@@ -143,6 +143,8 @@ pub(crate) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // own Wayland listener or modifying WAYLAND_DISPLAY in child environments.
     let (mut backend, mut winit_events) = winit::init::<GlesRenderer>()?;
     backend.window().set_title("Denial");
+    // Denial composites the guest cursor, including client-provided shapes.
+    backend.window().set_cursor_visible(false);
 
     let initial_window = backend.window_size();
     let initial_size = PixelSize::new(
@@ -373,8 +375,11 @@ pub(crate) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             let mut flush_clients = false;
             let status = winit_events.dispatch_new_events(|event| match event {
                 WinitEvent::Input(input_event) => {
-                    flush_clients |=
-                        wayland_frontend::process_routed_input_event(&mut events, input_event, "winit");
+                    flush_clients |= wayland_frontend::process_winit_input_event(
+                        &mut events,
+                        input_event,
+                        || backend.window_size(),
+                    );
                 }
                 WinitEvent::Resized { size, scale_factor } => {
                     pending_resize = Some((size, scale_factor));

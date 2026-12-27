@@ -436,7 +436,7 @@ PKG_VERSION_CLEAN="${DENIAL_VERSION//-/.}"
 log "Packaging native $PKG_FORMAT package for $BUILD_TARGET"
 case "$PKG_FORMAT" in
     deb)
-        DEB_VERSION="${DENIAL_VERSION/-/+}+zygone1"
+        DEB_VERSION="${DENIAL_VERSION/-/+}+zygone2"
         mkdir -p "$RUNTIME/DEBIAN" "$WORK_DIR/metadata/debian" "$RUNTIME/usr/share/doc/$PKG_NAME"
         cp -f "$RUNTIME/usr/share/licenses/$PKG_NAME/LICENSE" "$RUNTIME/usr/share/doc/$PKG_NAME/copyright"
 
@@ -536,7 +536,7 @@ PY
 %global __provides_exclude_from ^/usr/lib/(zygone-denial|denial)/.*$
 Name: $PKG_NAME
 Version: $PKG_VERSION_CLEAN
-Release: 1.zygone%{?dist}
+Release: 2.zygone%{?dist}
 Summary: Denial Wayland compositor and Flutter shell for Zygone (winit backend)
 License: GPL-3.0-or-later AND BSD-3-Clause AND Apache-2.0
 URL: https://github.com/denialwm/denial
@@ -588,7 +588,7 @@ EOF
         cat > "$ARCH_STAGE/PKGBUILD" <<EOF
 pkgname=$PKG_NAME
 pkgver=$PKG_VERSION_CLEAN
-pkgrel=1
+pkgrel=2
 pkgdesc='Denial Wayland compositor and Flutter desktop shell for Zygone (winit backend)'
 arch=(aarch64)
 url='https://github.com/denialwm/denial'

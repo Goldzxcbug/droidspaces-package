@@ -534,20 +534,59 @@
      B: InputBackend,
 --- a/compositor/src/bin/deniald/wayland_frontend/input.rs
 +++ b/compositor/src/bin/deniald/wayland_frontend/input.rs
-@@ -4107,15 +4107,17 @@
-     );
+@@ -2748,4 +2748,4 @@
+-    process_flutter_input_event(state, event, touch_mapping)
++    process_flutter_input_event(state, event, touch_mapping, None)
  }
  
--#[cfg(feature = "anland")]
--pub(in super::super) fn process_routed_input_event(
-+#[cfg(feature = "external-output")]
-+pub(in super::super) fn process_routed_input_event<B: InputBackend>(
-     state: &mut RuntimeState,
--    event: InputEvent<crate::anland_backend::seat_input::AnlandInputBackend>,
-+    event: InputEvent<B>,
+ #[cfg(feature = "external-output")]
+@@ -4113,9 +4113,54 @@
+     event: InputEvent<crate::anland_backend::seat_input::AnlandInputBackend>,
      power_device: &str,
--) -> bool {
+ ) -> bool {
 -    use crate::anland_backend::seat_input::AnlandInputBackend;
++    process_external_input_event(state, event, power_device, None)
++}
++
++#[cfg(feature = "winit")]
++pub(in super::super) fn process_winit_input_event(
++    state: &mut RuntimeState,
++    event: InputEvent<smithay::backend::winit::WinitInput>,
++    window_size: impl FnOnce() -> smithay::utils::Size<i32, smithay::utils::Physical>,
++) -> bool {
++    // Smithay 24647fc normalizes Y by width on press and final motion,
++    // but by height during motion. Use physical coordinates for all three.
++    let raw = match &event {
++        InputEvent::TouchDown { event } => Some(event.position()),
++        InputEvent::TouchMotion { event } => Some(event.position()),
++        _ => None,
++    };
++    let position = if let Some(raw) = raw {
++        let size = window_size();
++        if size.w <= 0 || size.h <= 0 {
++            return false;
++        }
++        let frontend = state.frontend();
++        Some(project_touch_position(
++            frontend.touch_bounds,
++            frontend.touch_transform,
++            raw.x / f64::from(size.w),
++            raw.y / f64::from(size.h),
++        ))
++    } else {
++        None
++    };
++    let flush = process_external_input_event(state, event, "winit", position);
++    // WinitInput has no TouchFrame event. Complete each pending client update.
++    flutter_route::flush_touch_frame(state) || flush
++}
++
++#[cfg(feature = "external-output")]
++fn process_external_input_event<B: InputBackend>(
++    state: &mut RuntimeState,
++    event: InputEvent<B>,
++    power_device: &str,
++    touch_position: Option<Point<f64, Logical>>,
 +) -> bool
 +where
 +    B::Device: tablet::TabletOutputDevice,
@@ -558,16 +597,18 @@
      }
      if !matches!(
          &event,
-@@ -4126,7 +4128,7 @@
+@@ -4126,7 +4171,7 @@
      if tablet::process_event(state, &event) {
          return true;
      }
 -    // Anland has exactly one consumer output. Its native coordinates already
 -    // refer to this output, without a libinput device-to-connector binding.
+-    process_flutter_input_event(state, event, None)
+-}
 +    // External outputs have a single desktop output whose native coordinates
 +    // already refer to it, without a libinput device-to-connector binding.
-     process_flutter_input_event(state, event, None)
- }
++    process_flutter_input_event(state, event, None, touch_position)
++}
 --- a/compositor/src/bin/deniald/wayland_frontend/startup.rs
 +++ b/compositor/src/bin/deniald/wayland_frontend/startup.rs
 @@ -21,7 +21,7 @@
@@ -638,15 +679,15 @@
  }
 --- a/compositor/src/bin/deniald/wayland_frontend.rs
 +++ b/compositor/src/bin/deniald/wayland_frontend.rs
-@@ -288,7 +288,7 @@
- use focus::{ClientSurface, KeyboardFocusTarget};
- use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
+@@ -290,6 +290,8 @@
  use idle_inhibit::IdleInhibitors;
--#[cfg(feature = "anland")]
-+#[cfg(feature = "external-output")]
+ #[cfg(feature = "anland")]
  pub(super) use input::process_routed_input_event;
++#[cfg(feature = "winit")]
++pub(super) use input::process_winit_input_event;
  use input::{ClientInputRoute, RoutedPointerTarget};
  pub(super) use input::{init_libinput, reset_all_input_devices};
+ pub(super) use input::{
 --- a/compositor/src/bin/deniald/wire.rs
 +++ b/compositor/src/bin/deniald/wire.rs
 @@ -1310,7 +1310,7 @@
@@ -671,3 +712,71 @@
  #[path = "deniald/ambient_display.rs"]
  mod ambient_display;
  #[path = "deniald/application_theming.rs"]
+--- a/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs
++++ b/compositor/src/bin/deniald/wayland_frontend/input/flutter_route.rs
+@@ -286,7 +286,17 @@
++pub(super) fn flush_touch_frame(state: &mut RuntimeState) -> bool {
++    if !std::mem::take(&mut state.frontend_mut().client_touch_frame_pending) {
++        return false;
++    }
++    let touch = state.frontend().seat.get_touch().expect("seat has no touch");
++    touch.frame(state);
++    true
++}
++
+ pub(super) fn process_flutter_input_event<B: InputBackend>(
+     state: &mut RuntimeState,
+     event: InputEvent<B>,
+     touch_mapping: Option<(Rectangle<i32, Logical>, OutputTransform)>,
++    touch_position: Option<Point<f64, Logical>>,
+ ) -> bool {
+     debug_assert!(!matches!(&event, InputEvent::Keyboard { .. }));
+     let secure_locked = state.secure_session_locked();
+@@ -317,11 +327,11 @@
+             state.frontend_mut().edge_swipe_candidates.remove(&slot);
+             let (position, scene_position, software_keyboard_touch, deck_origin) = {
+                 let frontend = state.frontend_mut();
+-                let position = {
++                let position = touch_position.unwrap_or_else(|| {
+                     let (bounds, transform) = touch_mapping
+                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
+                     output_bound_absolute_position(touch_event, bounds, transform)
+-                };
++                });
+                 let scene_position = position - frontend.atlas_origin;
+                 let deck_origin = frontend.input_deck_output.and_then(|id| {
+                     frontend
+@@ -568,11 +578,11 @@
+             let slot = i32::from(touch_event.slot());
+             let (position, scene_position) = {
+                 let frontend = state.frontend();
+-                let position = {
++                let position = touch_position.unwrap_or_else(|| {
+                     let (bounds, transform) = touch_mapping
+                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
+                     output_bound_absolute_position(touch_event, bounds, transform)
+-                };
++                });
+                 (position, position - frontend.atlas_origin)
+             };
+             let deck_contact = state.input_deck.screen_gestures.contains(slot);
+@@ -736,18 +746,7 @@
+             }
+             client_target
+         }
+-        InputEvent::TouchFrame { .. }
+-            if std::mem::take(&mut state.frontend_mut().client_touch_frame_pending) =>
+-        {
+-            let touch = state
+-                .frontend()
+-                .seat
+-                .get_touch()
+-                .expect("seat has no touch");
+-            touch.frame(state);
+-            true
+-        }
+-        InputEvent::TouchFrame { .. } => false,
++        InputEvent::TouchFrame { .. } => flush_touch_frame(state),
+         InputEvent::TouchCancel {
+             event: touch_event, ..
+         } => {
