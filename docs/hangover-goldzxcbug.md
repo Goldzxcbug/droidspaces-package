@@ -1,19 +1,16 @@
 # Hangover 迁移到 Goldzxcbug/hangover 操作手册
 
 本文件记录 `droidspaces-package` 的 Hangover 构建来源迁移、测试和回滚方式。
-本轮只做本地分支代码修改，不推送、不发布、不修改正式 Release。
 
-## 分支与状态
+## 构建与发布
 
-- 核心仓库 `/home/gold/文档/仓库/hangover`：本地 `dev` 分支已完成第一版迁移
-  （`version.env`、`scripts/version.sh`、补丁体系、Wine 默认配置、Ubuntu
-  25.10/Fedora 43/Arch 打包规则、只读校验工作流）。`master` 未改动。
-- 打包仓库 `/home/gold/文档/仓库/droidspaces-package`：本地工作分支
-  `hangover-goldzxcbug` 已将 Hangover 默认来源切到
-  `https://github.com/Goldzxcbug/hangover.git`，并拆分出只读测试工作流。
-  `main` 未改动。
-- 当前**只完成代码修改与本地静态/脚本测试**；ARM64 包构建、实机 Wine
-  前缀验证、正式发布均未执行。
+打包仓库的 `build-wine.yml` 仅在 `main` 分支运行，每周日 UTC+8 10:00
+自动构建全部 8 个目标。默认源码为 `https://github.com/Goldzxcbug/hangover.git`
+的 `droidspaces` 分支。手动运行时可指定仓库、分支或提交，并选择全部或单一目标。
+
+**手动构建成功也会更新 GitHub Release。** 关闭 `publish_cnb` 只会跳过 CNB 同步。
+构建作业使用只读权限。所选目标全部构建成功后，`release` 作业才会使用写权限
+更新滚动发布，并按配置同步 CNB。
 
 ## 候选基线提醒
 
@@ -34,7 +31,7 @@ DXVK_REPO=https://github.com/mikugirls/dxvk.git
 DXVK_COMMIT=1db13be41b2efcd19304036fd370019a0443f63f
 ```
 
-`build-wine-core.yml` 的 `prepare` 作业从候选提交读取 `version.env` 并调用
+`build-wine.yml` 的 `prepare` 作业从候选提交读取 `version.env` 并调用
 `scripts/version.sh`，输出：
 
 | 字段 | 示例 | 用途 |
@@ -54,27 +51,7 @@ DXVK 不再检出浮动 `main`，而是按 `version.env` 的完整 SHA 检出；
 因此首个候选固定为迁移时观察到的 `mikugirls/dxvk` `main` 头
 `1db13be41b2efcd19304036fd370019a0443f63f`（`RELEASE` 3.1），尚未做实机验证。
 
-## 构建来源与测试路径
-
-- `.github/workflows/build-wine.yml`：生产入口。仅允许 `main` 触发，
-  构建作业只读，`permissions: contents: write` 仅在发布作业使用；调度每周日运行，
-  预算 `all` 时要求 8 个目标全部新构建成功，任何目标失败都不会更新滚动
-  发布。`publish_cnb` 只控制 CNB 同步。
-- `.github/workflows/build-wine-core.yml`：只读可复用构建核心，只声明
-  `contents: read` 且不接收发布 token 或 CNB secret，通过
-  `workflow_call` outputs 暴露版本与组件提交。
-- `.github/workflows/build-wine-release.yml`：独立写权限可复用发布工作流，
-  只在构建成功后更新滚动发布并可选同步 CNB。
-- `.github/workflows/build-wine-test.yml`：只读测试工作流，只调用只读构建核心，
-  不接收发布 secret，只上传 Actions artifact；
-  推送 `hangover-goldzxcbug` 分支或手动触发（若文件已在默认分支）即可运行，
-  可指定候选仓库和 ref。
-
-发布逻辑从核心拆出，是因为 GitHub 在启动可复用工作流前会校验被调用工作流
-所有作业的权限不得超过调用方；若只读测试入口调用的工作流内部声明了
-`contents: write` 作业，整个运行会在创建任何作业前以 `startup_failure`
-失败。拆成只读构建与独立发布两个可复用工作流后，测试入口保持严格只读，
-生产入口仅在构建成功后的发布作业授予写权限。
+## 发布清单
 
 清单保持 `format=1`、`release_tag=hangover-wine-packages`、目标资产行与
 `${target}_sha256` 不变，安装器兼容性不变；新增目标级字段记录
@@ -121,12 +98,12 @@ Debian 版本排序因本机没有 `dpkg`，用 Debian 比较规则脚本校验�
 
 ## 正式切换步骤（需人工授权）
 
-1. 推送核心仓库 `dev` 分支和打包仓库 `hangover-goldzxcbug` 分支。
-2. 在打包仓库触发 `build-wine-test.yml`，验证全部 8 个目标构建产物、
+1. 将候选提交推送到核心仓库的 `dev` 分支。
+2. 在独立测试环境构建并验证全部 8 个目标的产物、
    包内容与架构，并在 ARM64 设备上做新装/升级/降级/卸载和 Wine 前缀测试。
 3. 验证通过后，将核心仓库 `dev` 晋级到 `droidspaces` 分支。
 4. 保存当前线上全部归档、安装器、清单、摘要以及必要的前缀备份。
-5. 合并打包仓库工作分支到 `main`（或确认工作流默认 ref 指向已验证提交），
+5. 确认打包仓库 `main` 的正式工作流默认 ref 指向已验证提交，
    首次先用单一目标和全部目标各做一次核对，再恢复正常周构建。
 
 ## 回滚步骤
@@ -136,7 +113,6 @@ Debian 版本排序因本机没有 `dpkg`，用 Debian 比较规则脚本校验�
 - 发布回滚：切换前保存的归档、`install-hangover-wine.sh` 和
   `hangover-wine-manifest` 重新上传到 `hangover-wine-packages`；安装器会按
   清单选择旧归档。若只需来源回退，将生产工作流默认
-  `hangover_repo`/`hangover_ref` 改回旧来源的已验证提交，并用测试工作流
-  验证后再恢复定时构建。
+  `hangover_repo`/`hangover_ref` 改回旧来源的已验证提交，核对后再恢复定时构建。
 - 用户前缀：删除/替换 `/var/lib/droidspaces-tui/components/hangover.version`
   不会自动回退 Wine 前缀；需要时先卸载旧包、恢复前缀备份后再安装旧包。

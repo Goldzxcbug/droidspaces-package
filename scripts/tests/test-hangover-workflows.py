@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
 import subprocess
@@ -15,10 +17,6 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 PRODUCTION = WORKFLOWS / "build-wine.yml"
-TEST = WORKFLOWS / "build-wine-test.yml"
-CORE = WORKFLOWS / "build-wine-core.yml"
-RELEASE = WORKFLOWS / "build-wine-release.yml"
-
 failures: list[str] = []
 
 
@@ -49,218 +47,82 @@ def shell_runs(data):
                 yield job_name, index, step.get("name", ""), run
 
 
-for path in (PRODUCTION, TEST, CORE, RELEASE):
-    check(path.is_file(), f"missing workflow: {path.name}")
-if failures:
-    print("\n".join(failures), file=sys.stderr)
-    raise SystemExit(1)
-
 production = load(PRODUCTION)
-test = load(TEST)
-core = load(CORE)
-release_wf = load(RELEASE)
-
-production_inputs = triggers(production)["workflow_dispatch"]["inputs"]
+jobs = production["jobs"]
+events = triggers(production)
+check(set(events) == {"schedule", "workflow_dispatch"}, "unexpected workflow triggers")
+check(events["schedule"] == [{"cron": "0 2 * * 0"}], "weekly schedule changed")
+inputs = events["workflow_dispatch"]["inputs"]
 check(
-    "Goldzxcbug/hangover.git" in production_inputs["hangover_repo"]["default"],
-    "production workflow must default to Goldzxcbug/hangover",
+    set(inputs) == {"build_target", "hangover_repo", "hangover_ref", "publish_cnb"},
+    "unexpected manual inputs",
 )
-check(
-    "mikugirls" not in production_inputs["hangover_repo"]["default"],
-    "production workflow still defaults to mikugirls/hangover",
-)
-check(
-    production_inputs["hangover_ref"]["default"] == "droidspaces",
-    "production workflow should default to the droidspaces branch",
-)
-check(
-    "schedule" in triggers(production),
-    "production workflow lost the weekly schedule",
-)
-check(
-    production.get("permissions", {}).get("contents") == "read",
-    "production caller top-level permissions should be read-only",
-)
-check(
-    "check-main" in production["jobs"],
-    "production workflow must keep the main-branch guard",
-)
-build_call = production["jobs"]["build"]
-check(
-    build_call.get("permissions", {}).get("contents") == "read",
-    "production build job must stay read-only",
-)
-check(
-    "secrets" not in build_call,
-    "production build job must not receive publish secrets",
-)
-check(
-    set(build_call.get("with", {})) == {"build_target", "hangover_ref", "hangover_repo"},
-    "production build job must only pass build inputs to read-only core",
-)
-release_call = production["jobs"].get("release", {})
-check(
-    release_call.get("needs") == "build"
-    and release_call.get("uses") == "./.github/workflows/build-wine-release.yml",
-    "production release job must run after build via the release workflow",
-)
-check(
-    release_call.get("permissions", {}).get("contents") == "write",
-    "production release job must request write permission explicitly",
-)
-release_if = release_call.get("if", "")
-check(
-    "always()" not in release_if
-    and "needs.build.result == 'success'" in release_if,
-    "production release job must require a successful build without always()",
-)
-check(
-    "secrets" in release_call and "CNB_TOKEN" in release_call["secrets"],
-    "production caller must pass CNB_TOKEN explicitly to release",
-)
-check(
-    "publish_cnb" in release_call.get("with", {}),
-    "production caller must pass publish_cnb to release",
-)
-for key in (
-    "hangover_commit",
-    "hangover_version",
-    "deb_version",
-    "rpm_version",
-    "arch_version",
-    "droidspaces_revision",
-    "dxvk_repo",
-    "dxvk_commit",
-):
+for key, default in {
+    "build_target": "all",
+    "hangover_repo": "https://github.com/Goldzxcbug/hangover.git",
+    "hangover_ref": "droidspaces",
+}.items():
+    check(inputs[key]["default"] == default, f"unexpected default for {key}")
+    env_key = "BUILD_TARGET_INPUT" if key == "build_target" else key.upper()
     check(
-        f"needs.build.outputs.{key}" in str(release_call.get("with", {}).get(key, "")),
-        f"production release job must pass {key} from core outputs",
+        f"inputs.{key} || '{default}'" in production["env"][env_key],
+        f"scheduled runs must use the same default for {key}",
     )
 
-test_inputs = triggers(test)["workflow_dispatch"]["inputs"]
-check(
-    test_inputs["hangover_ref"]["default"] == "dev",
-    "test workflow should default to the dev candidate branch",
-)
-check(
-    "mikugirls" not in test_inputs["hangover_repo"]["default"],
-    "test workflow defaults to the old Hangover source",
-)
-check(
-    test.get("permissions", {}).get("contents") == "read",
-    "test workflow must be read-only",
-)
-test_call = test["jobs"]["test-build"]
-check(
-    test_call.get("permissions", {}).get("contents") == "read",
-    "test build job must be read-only",
-)
-check(
-    set(test_call.get("with", {}))
-    == {"build_target", "hangover_ref", "hangover_repo"},
-    "test workflow must only pass build inputs to read-only core",
-)
-test_text = TEST.read_text()
-check(
-    "inputs.build_target || 'all'" in test_text
-    and "inputs.hangover_ref || 'dev'" in test_text
-    and "https://github.com/Goldzxcbug/hangover.git" in test_text,
-    "test workflow push trigger must provide defaults when inputs are empty",
-)
-check(
-    "secrets" not in test_call,
-    "test workflow must not receive publish secrets",
-)
-check(
-    "CNB_TOKEN" not in TEST.read_text(),
-    "test workflow must not reference CNB_TOKEN",
-)
-
-check(
-    list(triggers(core).keys()) == ["workflow_call"],
-    "core workflow must only be triggered via workflow_call",
-)
-check(
-    core.get("permissions", {}).get("contents") == "read",
-    "core workflow top-level permissions must be read-only",
-)
-core_call = triggers(core)["workflow_call"]
-check(
-    "secrets" not in core_call,
-    "core workflow must not declare publish secrets",
-)
-check(
-    "release" not in core["jobs"],
-    "write-scoped release job must not live in read-only core",
-)
-for job_name, job in core["jobs"].items():
-    job_permissions = job.get("permissions")
-    if job_permissions is not None:
+check(production["permissions"] == {"contents": "read"}, "expected read-only default")
+for name, job in jobs.items():
+    if name != "release":
         check(
-            job_permissions.get("contents") == "read",
-            f"core job {job_name} must stay read-only",
+            job.get("permissions", production["permissions"]) == {"contents": "read"}
+            and "secrets." not in str(job),
+            f"{name} must stay read-only and receive no secrets",
         )
-for key in (
-    "hangover_commit",
-    "hangover_version",
-    "deb_version",
-    "rpm_version",
-    "arch_version",
-    "droidspaces_revision",
-    "dxvk_repo",
-    "dxvk_commit",
-):
-    check(
-        key in core_call.get("outputs", {}),
-        f"core workflow must expose output {key}",
-    )
+prepare_steps = job_steps(production, "prepare")
 check(
-    "CNB_TOKEN" not in CORE.read_text(),
-    "read-only core workflow must not reference CNB_TOKEN",
+    '"$GITHUB_REF" != refs/heads/main' in prepare_steps[0]["run"],
+    "prepare must guard the main branch before building",
 )
+matrix = next(step for step in prepare_steps if step.get("id") == "targets")
+options = inputs["build_target"]["options"]
+for target in options:
+    with tempfile.NamedTemporaryFile() as output:
+        subprocess.run(
+            ["bash", "-c", matrix["run"]],
+            env={**os.environ, "BUILD_TARGET_INPUT": target, "GITHUB_OUTPUT": output.name},
+            check=True,
+            capture_output=True,
+        )
+        targets = json.loads(output.read().decode().removeprefix("targets="))
+        expected = [item for item in options if item != "all"] if target == "all" else [target]
+        check(targets == expected, f"incorrect matrix for {target}")
 
-release_triggers = triggers(release_wf)
+release = jobs["release"]
 check(
-    list(release_triggers.keys()) == ["workflow_call"],
-    "release workflow must only be triggered via workflow_call",
+    set(release["needs"]) == {"prepare", "build"}
+    and "needs.build.result == 'success'" in release["if"]
+    and "!cancelled()" in release["if"],
+    "release must depend on successful builds",
 )
 check(
-    release_wf.get("permissions", {}).get("contents") == "write",
-    "release workflow top-level permissions must allow publishing",
-)
-release_inputs = release_triggers["workflow_call"].get("inputs", {})
-for key in (
-    "build_target",
-    "hangover_repo",
-    "hangover_ref",
-    "hangover_commit",
-    "hangover_version",
-    "deb_version",
-    "rpm_version",
-    "arch_version",
-    "droidspaces_revision",
-    "dxvk_repo",
-    "dxvk_commit",
-    "publish_cnb",
-):
-    check(key in release_inputs, f"release workflow must declare input {key}")
-release = release_wf["jobs"]["release"]
-check(
-    release.get("permissions", {}).get("contents") == "write",
-    "release job must request write permission explicitly",
+    release["permissions"] == {"contents": "write"},
+    "only the release job should request write permission",
 )
 check(
-    release.get("concurrency", {}).get("group") == "hangover-wine-package-release",
+    release["concurrency"]["group"] == "hangover-wine-package-release",
     "release job must preserve its serialization group",
 )
+sync = next(step for step in release["steps"] if "CNB_TOKEN" in step.get("env", {}))
 check(
-    "needs" not in release and "if" not in release,
-    "release workflow job should not depend on caller-specific needs/if",
+    "github.event_name != 'workflow_dispatch' || inputs.publish_cnb" in sync["if"]
+    and sync["env"]["CNB_TOKEN"] == "${{ secrets.CNB_TOKEN }}",
+    "scheduled sync and manual CNB control must be preserved",
 )
-check(
-    "CNB_TOKEN" in release_triggers["workflow_call"].get("secrets", {}),
-    "release workflow must declare optional CNB_TOKEN secret",
-)
+for key in jobs["prepare"]["outputs"]:
+    if key != "targets":
+        check(
+            f"needs.prepare.outputs.{key}" in str(release["steps"]),
+            f"release must consume prepare output {key}",
+        )
 
 release_script = "\n".join(
     run for _, _, _, run in shell_runs({"jobs": {"release": release}})
@@ -294,58 +156,52 @@ check(
     "release upload/edit logic is missing",
 )
 
-core_text = CORE.read_text()
+workflow_text = PRODUCTION.read_text()
 check(
-    "ref: main" not in core_text,
+    "ref: main" not in workflow_text,
     "workflow still follows a floating main ref",
 )
 check(
-    'git -C dxvk-source fetch --quiet --depth=1 origin "$DXVK_COMMIT"' in core_text,
+    'git -C dxvk-source fetch --quiet --depth=1 origin "$DXVK_COMMIT"' in workflow_text,
     "DXVK checkout must use the pinned commit",
 )
 check(
-    "commit=%s" in core_text,
+    "commit=%s" in workflow_text,
     "DXVK version stamp must include the commit SHA",
 )
 check(
-    "URL:            https://github.com/Goldzxcbug/hangover" in core_text
-    and "url='https://github.com/Goldzxcbug/hangover'" in core_text,
+    "URL:            https://github.com/Goldzxcbug/hangover" in workflow_text
+    and "url='https://github.com/Goldzxcbug/hangover'" in workflow_text,
     "RPM/Arch package source URLs were not updated",
 )
 check(
-    "libarm64ecfex.so" in core_text and "libwow64fex.so" in core_text,
+    "libarm64ecfex.so" in workflow_text and "libwow64fex.so" in workflow_text,
     "Fedora/Arch package logic must install both FEX UnixLibs",
 )
 check(
-    "apply-wine-defaults.sh" in core_text
-    and "apply-patches.sh" in core_text,
+    "apply-wine-defaults.sh" in workflow_text
+    and "apply-patches.sh" in workflow_text,
     "build job must call core patch and Wine-defaults scripts",
 )
 check(
-    "persist-credentials: false" in RELEASE.read_text(),
+    release["steps"][0]["with"]["persist-credentials"] is False,
     "release installer checkout should not persist credentials",
 )
 
 # Every embedded shell block must parse with bash -n after neutralizing
 # GitHub expression substitutions.
-for workflow_name, data in (
-    ("build-wine.yml", production),
-    ("build-wine-test.yml", test),
-    ("build-wine-core.yml", core),
-    ("build-wine-release.yml", release_wf),
-):
-    for job_name, index, step_name, run in shell_runs(data):
-        sanitized = re.sub(r"\$\{\{.*?\}\}", "PLACEHOLDER", run, flags=re.S)
-        result = subprocess.run(
-            ["bash", "-n"],
-            input=sanitized,
-            text=True,
-            capture_output=True,
-        )
-        check(
-            result.returncode == 0,
-            f"{workflow_name}:{job_name} step {index} ({step_name}) bash -n failed: {result.stderr.strip()}",
-        )
+for job_name, index, step_name, run in shell_runs(production):
+    sanitized = re.sub(r"\$\{\{.*?\}\}", "PLACEHOLDER", run, flags=re.S)
+    result = subprocess.run(
+        ["bash", "-n"],
+        input=sanitized,
+        text=True,
+        capture_output=True,
+    )
+    check(
+        result.returncode == 0,
+        f"{PRODUCTION.name}:{job_name} step {index} ({step_name}) bash -n failed: {result.stderr.strip()}",
+    )
 
 # Standalone installer must still render and parse.
 installer = ROOT / "scripts" / "tui" / "install-hangover-wine.sh"
