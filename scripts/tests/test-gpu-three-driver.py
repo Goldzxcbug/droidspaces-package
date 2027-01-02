@@ -2759,6 +2759,19 @@ def test_mali_distribution_workflow_and_dual_package_validator() -> None:
     assert "~alhkxsj." not in wf_text, "avoid '~' in GitHub Release asset names"
     assert "IFS=' | '" not in wf_text, "multi-char IFS join bug must not reappear"
 
+    # Exercise the actual awk program with both Debian 12 asset names.
+    bookworm_awk = wf_text.split('previous_bookworm="$(awk', 1)[1].split("'\n", 1)[1].split("' \"$bookworm_dir/", 1)[0]
+    header = "sha256\tsize\tasset\n"
+    rows = ["a" * 64 + "\t100\t" + name + "\n" for name in (
+        "Adreno-lfdevs_27.0.0-devel-1_debian12_arm64.tar.gz",
+        "mesa-for-android-container_27.0.0-devel-1_debian_bookworm_arm64.tar.gz")]
+    for data in ("", *rows, "".join(rows)):
+        proc = subprocess.run(["awk", "-F", "\t", bookworm_awk], input=header + data,
+                              text=True, capture_output=True, env=clean_base_env())
+        assert proc.returncode == (0 if data in rows else 1), proc.stderr
+        if data in rows:
+            assert proc.stdout == data
+
     # Verify install-mesa.sh & droidspaces-tui.sh support new clear naming + backward-compatible legacy naming + unified tag.
     naming_script = f"""
 set -euo pipefail

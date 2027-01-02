@@ -1025,10 +1025,8 @@ jobs:
             # 同时兼容新命名 Adreno-lfdevs_<ver>_debian12_arm64.tar.gz 与旧命名 mesa-for-android-container_<ver>_debian_bookworm_arm64.tar.gz
             if ! previous_bookworm="$(awk -F '\t' '
               $0 == "sha256\tsize\tasset" { assets = 1; next }
-              assets && NF == 3 && (
-                $3 ~ /^Adreno-lfdevs_[[:alnum:]_.+~-]+_debian12_arm64\.tar\.gz$/ ||
-                $3 ~ /^mesa-for-android-container_[[:alnum:]_.+~-]+_debian_bookworm_arm64\.tar\.gz$/
-              ) {
+              assets && NF == 3 && ($3 ~ /^Adreno-lfdevs_[[:alnum:]_.+~-]+_debian12_arm64\.tar\.gz$/ ||
+                $3 ~ /^mesa-for-android-container_[[:alnum:]_.+~-]+_debian_bookworm_arm64\.tar\.gz$/) {
                 print
                 count++
               }
