@@ -1628,6 +1628,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: 留存 Debian 13 高通驱动和媒体校验文件供容器测试
+        if: ${{ startsWith(github.ref, 'refs/heads/verify/') && inputs.distribute_qualcomm && inputs.distribute_mali_kbase }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: verified-adreno-debian13
+          path: |
+            ${{ steps.qualcomm_assets.outputs.asset_dir }}/Adreno-lfdevs_*_debian13_arm64.tar.gz
+            ${{ steps.qualcomm_assets.outputs.asset_dir }}/mesa-distribution-manifest
+            ${{ steps.qualcomm_assets.outputs.asset_dir }}/mesa-versions-manifest
+            ${{ steps.qualcomm_assets.outputs.asset_dir }}/msm_drm_drv_video.so
+            ${{ steps.qualcomm_assets.outputs.asset_dir }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
       - name: 确保滚动标签存在
         if: ${{ github.ref == 'refs/heads/main' }}
         shell: bash
@@ -1889,3 +1903,33 @@ jobs:
             exit 1
           }
           bash scripts/publish-cnb-release.sh "$DISTRIBUTION_TAG"
+
+  verify-debian13-install:
+    name: Debian 13 ARM64 三驱动与官方 Mesa 共存
+    needs: distribute
+    if: ${{ startsWith(github.ref, 'refs/heads/verify/') && inputs.distribute_qualcomm && inputs.distribute_mali_kbase }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: Goldzxcbug/Droidspaces-rootfs-Desktop-builder
+          ref: ${{ github.ref_name }}
+          path: builder
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-*-debian13
+          merge-multiple: true
+          path: assets
+      - name: 用本次分发产物运行 Rootfs 安装与 APT 校验
+        run: |
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$PWD/assets:/assets:ro" \
+            -v "$PWD/builder/scripts:/builder:ro" debian:trixie-slim \
+            bash /scripts/tests/test-gpu-debian13-container.sh
