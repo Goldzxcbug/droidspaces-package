@@ -1347,17 +1347,17 @@ component_release_parts() {
     case "$component" in
         mesa)
             tag="mesa-for-android-container"
-            prefix="mesa-for-android-container_"
+            prefix="Adreno-lfdevs_"
             case "$SYSTEM_ID:$SYSTEM_VERSION" in
                 arch:*|archarm:*|archlinux:*) suffix="_archlinux_arm64.tar" ;;
-                debian:12*) suffix="_debian_bookworm_arm64.tar.gz" ;;
-                debian:13*) suffix="_debian_trixie_arm64.tar.gz" ;;
-                ubuntu:24.04*) suffix="_ubuntu_noble_arm64.tar.gz" ;;
-                ubuntu:25.10*) suffix="_ubuntu_questing_arm64.tar.gz" ;;
-                ubuntu:26.04*) suffix="_ubuntu_resolute_arm64.tar.gz" ;;
-                fedora:43*) suffix="_fedora_43_arm64.tar.gz" ;;
-                fedora:44*) suffix="_fedora_44_arm64.tar.gz" ;;
-                fedora:45*) suffix="_fedora_45_arm64.tar.gz" ;;
+                debian:12*) suffix="_debian12_arm64.tar.gz" ;;
+                debian:13*) suffix="_debian13_arm64.tar.gz" ;;
+                ubuntu:24.04*) suffix="_ubuntu24.04_arm64.tar.gz" ;;
+                ubuntu:25.10*) suffix="_ubuntu25.10_arm64.tar.gz" ;;
+                ubuntu:26.04*) suffix="_ubuntu26.04_arm64.tar.gz" ;;
+                fedora:43*) suffix="_fedora43_arm64.tar.gz" ;;
+                fedora:44*) suffix="_fedora44_arm64.tar.gz" ;;
+                fedora:45*) suffix="_fedora45_arm64.tar.gz" ;;
                 *) return 1 ;;
             esac
             ;;
@@ -1584,6 +1584,33 @@ parse_component_manifest_version() {
                 ;;
         esac
     done < <(component_manifest_asset_names "$manifest")
+    if ((count == 0)) && [[ "$component" == mesa ]]; then
+        local legacy_prefix="mesa-for-android-container_" legacy_suffix=""
+        case "$suffix" in
+            _archlinux_arm64.tar) legacy_suffix="_archlinux_arm64.tar" ;;
+            _debian12_arm64.tar.gz) legacy_suffix="_debian_bookworm_arm64.tar.gz" ;;
+            _debian13_arm64.tar.gz) legacy_suffix="_debian_trixie_arm64.tar.gz" ;;
+            _ubuntu24.04_arm64.tar.gz) legacy_suffix="_ubuntu_noble_arm64.tar.gz" ;;
+            _ubuntu25.10_arm64.tar.gz) legacy_suffix="_ubuntu_questing_arm64.tar.gz" ;;
+            _ubuntu26.04_arm64.tar.gz) legacy_suffix="_ubuntu_resolute_arm64.tar.gz" ;;
+            _fedora43_arm64.tar.gz) legacy_suffix="_fedora_43_arm64.tar.gz" ;;
+            _fedora44_arm64.tar.gz) legacy_suffix="_fedora_44_arm64.tar.gz" ;;
+            _fedora45_arm64.tar.gz) legacy_suffix="_fedora_45_arm64.tar.gz" ;;
+        esac
+        if [[ -n "$legacy_suffix" ]]; then
+            while IFS= read -r name; do
+                case "$name" in
+                    "$legacy_prefix"*"$legacy_suffix")
+                        version="${name#"$legacy_prefix"}"
+                        version="${version%"$legacy_suffix"}"
+                        valid_component_version "$version" || continue
+                        selected="$version"
+                        ((count += 1))
+                        ;;
+                esac
+            done < <(component_manifest_asset_names "$manifest")
+        fi
+    fi
     ((count == 1)) || return 1
     printf '%s' "$selected"
 }
@@ -2031,6 +2058,7 @@ run_component() {
     local label="${2:-}"
     local installer status skip_confirm=false argument
     local -a source_argument=()
+    local -a gpu_mode_args=()
 
     if [[ $# -ge 2 ]]; then
         shift 2
@@ -2040,6 +2068,18 @@ run_component() {
     for argument in "$@"; do
         [[ "$argument" != --choose-version ]] || skip_confirm=true
     done
+    if [[ "$component" == mesa ]] && is_universal_gpu_image; then
+        local has_media_only=false has_install_or_uninstall=false
+        for argument in "$@"; do
+            case "$argument" in
+                --media-only) has_media_only=true ;;
+                --install-adreno|--uninstall-adreno|--install-mali|--uninstall-mali|--uninstall) has_install_or_uninstall=true ;;
+            esac
+        done
+        if [[ "$has_media_only" == false && "$has_install_or_uninstall" == false ]]; then
+            gpu_mode_args=(--install-adreno)
+        fi
+    fi
 
     clear_screen
     draw_header
@@ -2077,7 +2117,7 @@ run_component() {
     printf '\n%b%s%b\n\n' "$COLOR_BLUE" \
         "$(msg '安装器开始运行。' 'Starting installer.')" "$COLOR_RESET"
     COMPONENT_REFRESH_REQUIRED=true
-    if invoke_component_installer "$component" "$installer" "${source_argument[@]}" "$@"; then
+    if invoke_component_installer "$component" "$installer" "${source_argument[@]}" "$@" "${gpu_mode_args[@]}"; then
         status=0
     else
         status=$?
@@ -2097,6 +2137,7 @@ run_component() {
 
 run_component_uninstall() {
     local component="$1" label="$2" installer status
+    local -a gpu_uninstall_args=()
 
     clear_screen
     draw_header
@@ -2119,7 +2160,12 @@ run_component_uninstall() {
     confirm_run "$(msg "卸载 $label" "uninstall $label")" || return
     printf '\n'
     COMPONENT_REFRESH_REQUIRED=true
-    if invoke_component_installer "$component" "$installer" --uninstall; then
+    if [[ "$component" == mesa ]] && is_universal_gpu_image; then
+        gpu_uninstall_args=(--uninstall-adreno)
+    else
+        gpu_uninstall_args=(--uninstall)
+    fi
+    if invoke_component_installer "$component" "$installer" "${gpu_uninstall_args[@]}"; then
         status=0
     else
         status=$?
@@ -2368,6 +2414,15 @@ gpu_helper() {
     bash "$helper" "$@"
 }
 
+is_universal_gpu_image() {
+    local marker="${DROIDSPACES_GPU_INSTALL_MODE_FILE:-/etc/droidspaces/gpu-install-mode}" content
+    [[ -f "$marker" && ! -L "$marker" && -r "$marker" ]] || return 1
+    content="$(cat -- "$marker" 2>/dev/null || true)"
+    content="${content//$'\r'/}"
+    content="${content//$'\n'/}"
+    [[ "$content" == universal ]]
+}
+
 zygone_helper() {
     local helper="$ZYGONE_HELPER_INSTALLED"
     [[ ! -f "$ZYGONE_HELPER_LOCAL" ]] || helper="$ZYGONE_HELPER_LOCAL"
@@ -2559,6 +2614,10 @@ draw_component_menu_content() {
         ui_action 3 "$(msg '切换 OpenGL / Vulkan 路径' 'Switch OpenGL / Vulkan paths')"
         ui_action 4 "$(msg '选择 Mesa 版本' 'Select Mesa version')"
         ui_action 5 "$(msg '视频编解码' 'Video codecs')" "$(msg '驱动维护与实时监控' 'Driver maintenance and live monitoring')"
+        if ! is_universal_gpu_image && { [[ "$SYSTEM_ID" == debian ]] || [[ "$SYSTEM_ID" == ubuntu ]]; }; then
+            ui_action 6 "$(msg '修复旧版 APT Vulkan 依赖 (#8)' 'Repair legacy APT Vulkan dependency (#8)')" \
+                "$(msg '安装受 dpkg 管理的 droidspaces-turnip-icd 兼容包' 'Install the dpkg-managed droidspaces-turnip-icd package')"
+        fi
     else
         ui_action 1 "$(msg '更新/安装' 'Update/install')"
         ui_action 2 "$(msg '卸载' 'Uninstall')" '' "$COLOR_RED"
@@ -2684,7 +2743,7 @@ component_menu() {
                     begin_dynamic_menu
                 fi
                 ;;
-            4|5)
+            4|5|6)
                 if [[ "$component" == mesa ]]; then
                     restore_dynamic_menu_echo
                     case "$choice" in
@@ -2693,6 +2752,8 @@ component_menu() {
                             return
                             ;;
                         5) video_codec_menu; begin_dynamic_menu ;;
+                        6) run_component mesa "$(msg '修复旧版 APT Vulkan 依赖 (#8)' 'Repair legacy APT Vulkan dependency (#8)')" --install-turnip-icd-compat
+                            return ;;
                     esac
                 fi
                 ;;

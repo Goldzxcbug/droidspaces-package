@@ -1,0 +1,131 @@
+name: CI GPU & TUI 离线回归测试
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    name: 脚本静态检查与 GPU/TUI 离线回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: droidspaces-package
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v6
+        with:
+          path: droidspaces-package
+
+      - name: 检出与本次测试配套的 Anland 启动脚本
+        uses: actions/checkout@v6
+        with:
+          repository: Goldzxcbug/anland
+          ref: ${{ startsWith(github.ref, 'refs/heads/verify/') && github.ref_name || 'Gold' }}
+          path: Gold_anland
+          sparse-checkout: producers/common/startup
+          persist-credentials: false
+
+      - name: 确保 shellcheck 与 PyYAML 可用
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v shellcheck >/dev/null 2>&1 || missing+=(shellcheck)
+          python3 -c 'import yaml' >/dev/null 2>&1 || missing+=(python3-yaml)
+          if ((${#missing[@]} > 0)); then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+
+      - name: 检查 Shell 脚本语法与 shellcheck 静态规则
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          bash -n scripts/package-tui.sh
+          bash -n scripts/render-standalone-installer.sh
+          shellcheck -S error -x scripts/package-tui.sh
+
+          tui_scripts=(scripts/tui/*.sh scripts/tui/lib/*.sh)
+          ((${#tui_scripts[@]} > 0)) || {
+            echo "未找到 scripts/tui/*.sh 或 scripts/tui/lib/*.sh" >&2
+            exit 1
+          }
+          for script_path in "${tui_scripts[@]}"; do
+            bash -n "$script_path"
+            shellcheck -S error -x "$script_path"
+          done
+
+          test_scripts=(scripts/tests/*.sh)
+          for script_path in "${test_scripts[@]}"; do
+            bash -n "$script_path"
+          done
+
+          echo "Shell 语法与 shellcheck 检查通过（TUI 脚本 ${#tui_scripts[@]} 个，测试脚本 ${#test_scripts[@]} 个）。"
+
+      - name: 校验所有工作流 YAML 语法
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import glob
+          import sys
+          import yaml
+
+          files = sorted(glob.glob(".github/workflows/*.yml"))
+          if not files:
+              sys.exit("未找到任何 .github/workflows/*.yml 文件")
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              if not isinstance(data, dict):
+                  sys.exit(f"工作流 YAML 根节点不是映射：{path}")
+          print(f"YAML 语法校验通过（{len(files)} 个工作流文件）。")
+          PY
+
+      - name: 运行离线 Python 回归测试套件
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s ../Gold_anland/producers/common/startup/gpu-profile.sh
+          python3 -B scripts/tests/test-gpu-coexistence.py
+          python3 -B scripts/tests/test-gpu-three-driver.py
+          python3 -B scripts/tests/test-zygone-updates.py
+          python3 -B scripts/tests/test-hangover-workflows.py
+          # 说明：scripts/tests/test-gpu-kde-session.py 需要由 RootFS 构建流程预先准备
+          # 含 install-rootfs-tools.sh 及 libkwin6/kwin-wayland/xwayland 运行时的 STAGED_ROOT，
+          # 因此由镜像构建 CI 负责执行，不在此离线包仓库 CI 中直接调用。
+
+      - name: 校验 TUI 打包产物完整性
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$out_dir"' EXIT
+
+          rev="$(git rev-parse HEAD)"
+          bash scripts/package-tui.sh --output "$out_dir" --revision "$rev"
+
+          for artifact in Gold-bug-tui.tar.gz install-tui.sh Gold-bug-tui-manifest; do
+            [[ -s "$out_dir/$artifact" ]] || {
+              echo "打包产物缺失或为空：$artifact" >&2
+              exit 1
+            }
+          done
+
+          file_count="$(
+            tar -xzOf "$out_dir/Gold-bug-tui.tar.gz" tui/Gold-bug-tui-files \
+              | awk 'NR > 5 && NF >= 5 { count++ } END { print count + 0 }'
+          )"
+          ((file_count == 24)) || {
+            echo "打包脚本/共享库数量异常：期望 24，实际 $file_count" >&2
+            exit 1
+          }
+          echo "TUI 打包校验通过（共 $file_count 个脚本与共享库）。"

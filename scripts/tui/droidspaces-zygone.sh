@@ -243,7 +243,7 @@ zg_probe_env_conflicts() {
         if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+)[[:space:]]*= ]]; then
             key="${BASH_REMATCH[2]}"
             case "$key" in
-                ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_PRESENT_BACKEND|PULSE_SERVER)
+                ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_NO_DRM_DEVICE|XWAYLAND_FORCE_SURFACELESS|XWAYLAND_SURFACELESS_DEVICE|ANLAND_PRESENT_BACKEND|PULSE_SERVER)
                     if [[ -z "${seen[$key]+present}" ]]; then
                         seen["$key"]=1
                         ZG_ENV_CONFLICTS+=("$key")
@@ -1110,25 +1110,61 @@ config="${DROIDSPACES_DESKTOP_CONFIG:-/etc/droidspaces-desktop.conf}"
 [[ -r "$config" ]] || { echo "缺少桌面配置文件：$config" >&2; exit 1; }
 source "$config"
 
-zygone_prep='while [ ! -S /run/zygone/wayland-0 ]; do sleep 0.5; done; set -a; [ -r /run/droidspaces.env ] && . /run/droidspaces.env; [ -r /run/zygone/env ] && . /run/zygone/env; set +a; export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/zygone/wayland-0}"; unset ANLAND ANLAND_SOCKET ANLAND_DRM_DEVICE ANLAND_SKIP_IMPLICIT_SYNC_WAIT'
+zygone_prep='while [ ! -S /run/zygone/wayland-0 ]; do sleep 0.5; done; set -a; [ -r /run/droidspaces.env ] && . /run/droidspaces.env; [ -r /run/zygone/env ] && . /run/zygone/env; set +a; export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/zygone/wayland-0}"; unset ANLAND ANLAND_SOCKET ANLAND_DRM_DEVICE ANLAND_SKIP_IMPLICIT_SYNC_WAIT ANLAND_NO_DRM_DEVICE XWAYLAND_FORCE_SURFACELESS XWAYLAND_SURFACELESS_DEVICE'
+
+anland_gpu_wrap() {
+    local supports_no_drm="$1"
+    shift
+    local cmd='' arg escaped
+    for arg in "$@"; do
+        printf -v escaped '%q' "$arg"
+        cmd+="${cmd:+ }$escaped"
+    done
+    # Run these checks inside the login shell. The KWin library owns the
+    # capability marker, while kwin-wayland owns the matching profile helper.
+    if [[ $supports_no_drm == kwin ]]; then
+        cat <<'KWIN_SESSION'
+export ANLAND_BACKEND_SUPPORTS_NO_DRM=0
+unset ANLAND_NO_DRM_DEVICE XWAYLAND_FORCE_SURFACELESS XWAYLAND_SURFACELESS_DEVICE
+ds_kwin_dir=${ANLAND_KWIN_GPU_DIR:-/usr/lib/anland/kwin}
+if [[ -f $ds_kwin_dir/gpu-profile.sh && ! -L $ds_kwin_dir/gpu-profile.sh && -r $ds_kwin_dir/gpu-profile.sh ]]; then
+    export ANLAND_GPU_PROFILE_SCRIPT="$ds_kwin_dir/gpu-profile.sh"
+    if [[ -f $ds_kwin_dir/no-drm && ! -L $ds_kwin_dir/no-drm && -r $ds_kwin_dir/no-drm && $(<"$ds_kwin_dir/no-drm") == 1 ]]; then
+        export ANLAND_BACKEND_SUPPORTS_NO_DRM=1
+    fi
+fi
+KWIN_SESSION
+    else
+        printf 'export ANLAND_BACKEND_SUPPORTS_NO_DRM=%s\n' "$supports_no_drm"
+    fi
+    cat <<'GPU_SESSION'
+ds_gpu_exec=${DROIDSPACES_GPU_SESSION_EXEC:-/usr/local/libexec/droidspaces/gpu-session-exec}
+ds_gpu_profile=${ANLAND_GPU_PROFILE_SCRIPT:-/usr/lib/anland/gpu-profile.sh}
+GPU_SESSION
+    printf 'if [[ -x $ds_gpu_exec ]]; then exec "$ds_gpu_exec" -- %s; elif [[ -r $ds_gpu_profile ]]; then source "$ds_gpu_profile" && anland_gpu_profile_apply || exit 1; fi\nexec %s' "$cmd" "$cmd"
+}
 
 case "${DESKTOP:-}:${DISPLAY_BACKEND:-}" in
     none:x11) command_line='exit 0' ;;
     kde:x11) command_line='export DISPLAY="${DISPLAY:-:5}"; exec startplasma-x11' ;;
-    kde:anland-wayland) command_line='exec startplasma-wayland' ;;
+    kde:anland-wayland) command_line="$(anland_gpu_wrap kwin startplasma-wayland)" ;;
     kde:zygone-wayland) command_line="${zygone_prep}; exec startplasma-wayland" ;;
-    kde-mobile:anland-wayland) command_line='exec startplasmamobile' ;;
+    kde-mobile:anland-wayland) command_line="$(anland_gpu_wrap kwin startplasmamobile)" ;;
     kde-mobile:zygone-wayland) command_line="${zygone_prep}; exec startplasmamobile" ;;
-    gnome:anland-wayland) command_line='exec gnome-session --session=gnome' ;;
+    gnome:anland-wayland) command_line="$(anland_gpu_wrap 0 gnome-session --session=gnome)" ;;
     gnome:zygone-wayland) command_line="${zygone_prep}; exec gnome-session --session=gnome" ;;
-    anland-next:anland-wayland) command_line='exec /usr/bin/anland-session' ;;
-    niri:anland-wayland) command_line='exec /usr/bin/niri-anland' ;;
+    # Anland Next 的会话本体就是包内的 anland-session（会话 D-Bus + wayland
+    # 链接 + rootless Xwayland + mini-wm），不经过任何桌面环境。用 /usr/bin 下
+    # 的系统路径，不依赖用户家目录里的副本；XDG_RUNTIME_DIR 由脚本自己算，
+    # systemd 用户管理器不可用时它只告警继续，所以不需要用户级单元先起来。
+    anland-next:anland-wayland) command_line="$(anland_gpu_wrap 0 /usr/bin/anland-session)" ;;
+    niri:anland-wayland) command_line="$(anland_gpu_wrap 1 /usr/bin/niri-anland)" ;;
     niri:zygone-wayland) command_line="${zygone_prep}; exec /usr/bin/niri" ;;
-    hyprland:anland-wayland) command_line='exec /usr/bin/hyprland-anland' ;;
+    hyprland:anland-wayland) command_line="$(anland_gpu_wrap 0 /usr/bin/hyprland-anland)" ;;
     hyprland:zygone-wayland) command_line="${zygone_prep}; exec /usr/bin/Hyprland" ;;
-    mango:anland-wayland) command_line='exec /usr/bin/mango-anland' ;;
+    mango:anland-wayland) command_line="$(anland_gpu_wrap 0 /usr/bin/mango-anland)" ;;
     mango:zygone-wayland) command_line="${zygone_prep}; export WLR_BACKENDS=wayland; exec /usr/bin/mango" ;;
-    denial:anland-wayland) command_line='exec /usr/bin/denial-anland' ;;
+    denial:anland-wayland) command_line="$(anland_gpu_wrap 0 /usr/bin/denial-anland)" ;;
     denial:zygone-wayland) command_line="${zygone_prep}; exec /usr/bin/denial-zygone" ;;
     *)
         echo "不支持的桌面会话：${DESKTOP:-未设置}/${DISPLAY_BACKEND:-未设置}" >&2
@@ -1163,11 +1199,29 @@ zg_update_desktop_config_file() {
     chmod 0644 "$temporary" && mv -f -- "$temporary" "$ZYGONE_DESKTOP_CONFIG" || { rm -f -- "$temporary"; return 1; }
 }
 
+zg_use_universal_gpu_management() {
+    local root="$ZYGONE_ROOT_PREFIX"
+    local policy_file="${DROIDSPACES_GPU_POLICY_FILE:-$root/etc/droidspaces/gpu.conf}"
+    local selected_file="${DROIDSPACES_GPU_SELECTED_FILE:-$root/var/lib/droidspaces-gpu/selected.conf}"
+    local dev_root="${DROIDSPACES_GPU_DEV_ROOT:-/dev}"
+    dev_root="${dev_root%/}"
+    [[ -n "$dev_root" ]] || dev_root=/dev
+
+    if [[ -e "$policy_file" || -e "$selected_file" ]]; then
+        return 0
+    fi
+    if [[ -e "$dev_root/mali0" && ! -e "$dev_root/kgsl-3d0" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 zg_update_environment_for_backend() {
     local target="$1" dir temporary line key value
     local cur_loader='' cur_gallium='' cur_fd_kgsl='' cur_qt=''
     local -a add_assignments=()
     local strip_pattern=''
+    local universal_gpu=false
 
     dir="$(dirname -- "$ZYGONE_ENV_FILE")"
     install -d -m 0755 -- "$dir" || return 1
@@ -1192,7 +1246,7 @@ zg_update_environment_for_backend() {
 
     temporary="$(mktemp "$dir/.environment.tmp.XXXXXXXX")" || return 1
     if [[ "$target" == zygone-wayland ]]; then
-        strip_pattern='ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_PRESENT_BACKEND|WAYLAND_DISPLAY|GNOME_WAYLAND_DISPLAY|XWAYLAND_GBM_DEVICE|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE|PULSE_SERVER|QT_QPA_PLATFORM|WLR_BACKENDS'
+        strip_pattern='ANLAND|ANLAND_SOCKET|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_NO_DRM_DEVICE|XWAYLAND_FORCE_SURFACELESS|XWAYLAND_SURFACELESS_DEVICE|ANLAND_PRESENT_BACKEND|WAYLAND_DISPLAY|GNOME_WAYLAND_DISPLAY|XWAYLAND_GBM_DEVICE|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE|PULSE_SERVER|QT_QPA_PLATFORM|WLR_BACKENDS'
         if [[ "$cur_loader" == kgsl || "$cur_gallium" == kgsl ]]; then
             strip_pattern+='|GALLIUM_DRIVER|MESA_LOADER_DRIVER_OVERRIDE|FD_FORCE_KGSL|MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3'
             add_assignments+=(
@@ -1222,6 +1276,10 @@ zg_update_environment_for_backend() {
         fi
     else
         strip_pattern='MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE_DRI3|WLR_BACKENDS'
+        if zg_use_universal_gpu_management; then
+            universal_gpu=true
+            strip_pattern+='|ANLAND_DRM_DEVICE|ANLAND_SKIP_IMPLICIT_SYNC_WAIT|ANLAND_NO_DRM_DEVICE|XWAYLAND_FORCE_SURFACELESS|XWAYLAND_SURFACELESS_DEVICE|XWAYLAND_GBM_DEVICE|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|FD_FORCE_KGSL'
+        fi
         case "$ZG_DESKTOP" in
             kde|kde-mobile)
                 add_assignments+=(
@@ -1230,12 +1288,16 @@ zg_update_environment_for_backend() {
                     'WAYLAND_DISPLAY=wayland-0'
                     'ANLAND=1'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
-                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
                 )
-                case "$ZG_SYSTEM_ID" in
-                    arch|archarm|archlinux) add_assignments+=('XWAYLAND_GBM_DEVICE=/dev/dri/renderD128') ;;
-                esac
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=(
+                        'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                        'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                    )
+                    case "$ZG_SYSTEM_ID" in
+                        arch|archarm|archlinux) add_assignments+=('XWAYLAND_GBM_DEVICE=/dev/dri/renderD128') ;;
+                    esac
+                fi
                 ;;
             gnome)
                 add_assignments+=(
@@ -1249,8 +1311,10 @@ zg_update_environment_for_backend() {
                     'GNOME_WAYLAND_DISPLAY=wayland-anland'
                     'ANLAND=1'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
                 )
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=('ANLAND_DRM_DEVICE=/dev/dri/renderD128')
+                fi
                 ;;
             niri)
                 add_assignments+=(
@@ -1261,11 +1325,15 @@ zg_update_environment_for_backend() {
                     'ANLAND=1'
                     'ANLAND_PRESENT_BACKEND=legacy'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
-                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
-                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
-                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
                 )
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=(
+                        'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                        'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                        'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                        'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                    )
+                fi
                 ;;
             hyprland)
                 add_assignments+=(
@@ -1276,11 +1344,15 @@ zg_update_environment_for_backend() {
                     'ANLAND=1'
                     'ANLAND_PRESENT_BACKEND=legacy'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
-                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
-                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
-                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
                 )
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=(
+                        'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                        'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                        'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                        'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                    )
+                fi
                 ;;
             mango)
                 add_assignments+=(
@@ -1291,11 +1363,15 @@ zg_update_environment_for_backend() {
                     'ANLAND=1'
                     'ANLAND_PRESENT_BACKEND=legacy'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
-                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
-                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
-                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
                 )
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=(
+                        'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                        'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                        'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                        'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                    )
+                fi
                 ;;
             denial)
                 add_assignments+=(
@@ -1306,30 +1382,36 @@ zg_update_environment_for_backend() {
                     'ANLAND=1'
                     'ANLAND_PRESENT_BACKEND=legacy'
                     'ANLAND_SOCKET=/run/display.sock'
-                    'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
-                    'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
-                    'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
-                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
                 )
+                if [[ "$universal_gpu" == false ]]; then
+                    add_assignments+=(
+                        'ANLAND_DRM_DEVICE=/dev/dri/renderD128'
+                        'ANLAND_SKIP_IMPLICIT_SYNC_WAIT=1'
+                        'XWAYLAND_GBM_DEVICE=/dev/dri/renderD128'
+                        'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=1'
+                    )
+                fi
                 ;;
         esac
         if [[ -z "$cur_qt" ]]; then
             add_assignments+=('QT_QPA_PLATFORM="wayland;xcb"')
         fi
-        if [[ "$cur_loader" == kgsl || "$cur_gallium" == kgsl ]]; then
-            strip_pattern+='|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|FD_FORCE_KGSL'
-            add_assignments+=(
-                'MESA_LOADER_DRIVER_OVERRIDE=kgsl'
-                'GALLIUM_DRIVER=kgsl'
-                'FD_FORCE_KGSL=1'
-            )
-        elif [[ "$ZG_DESKTOP" == niri || "$ZG_DESKTOP" == hyprland || "$ZG_DESKTOP" == mango || "$ZG_DESKTOP" == denial ]]; then
-            if [[ -z "$cur_loader" && -z "$cur_gallium" ]]; then
+        if [[ "$universal_gpu" == false ]]; then
+            if [[ "$cur_loader" == kgsl || "$cur_gallium" == kgsl ]]; then
+                strip_pattern+='|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|FD_FORCE_KGSL'
                 add_assignments+=(
                     'MESA_LOADER_DRIVER_OVERRIDE=kgsl'
                     'GALLIUM_DRIVER=kgsl'
                     'FD_FORCE_KGSL=1'
                 )
+            elif [[ "$ZG_DESKTOP" == niri || "$ZG_DESKTOP" == hyprland || "$ZG_DESKTOP" == mango || "$ZG_DESKTOP" == denial ]]; then
+                if [[ -z "$cur_loader" && -z "$cur_gallium" ]]; then
+                    add_assignments+=(
+                        'MESA_LOADER_DRIVER_OVERRIDE=kgsl'
+                        'GALLIUM_DRIVER=kgsl'
+                        'FD_FORCE_KGSL=1'
+                    )
+                fi
             fi
         fi
         # Ensure updated Anland keys replace stale values cleanly.
@@ -1424,7 +1506,7 @@ zg_upgrade_legacy_start_session() {
     local root="$ZYGONE_ROOT_PREFIX"
     local session_bin="$root/usr/local/bin/start-desktop-session"
     [[ -f "$session_bin" ]] || return 0
-    if grep -Fq 'denial:zygone-wayland' "$session_bin" 2>/dev/null; then
+    if grep -Fq 'denial:zygone-wayland' "$session_bin" 2>/dev/null && grep -Fq 'gpu-session-exec' "$session_bin" 2>/dev/null; then
         return 0
     fi
     local content

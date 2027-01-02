@@ -23,14 +23,15 @@ ROLE=''
 TARGET=''
 MODE=''
 declare -a ROOT_SCRIPTS=(
-    droidspaces-tui.sh droidspaces-gpu.sh droidspaces-video.sh droidspaces-zygone.sh install-tui.sh
+    droidspaces-tui.sh droidspaces-gpu.sh droidspaces-gpu-init.sh droidspaces-gpu-session.sh
+    droidspaces-video.sh droidspaces-zygone.sh install-tui.sh
     install-mesa.sh install-hangover-wine.sh install-winefonts.sh install-mission-center.sh
     install-anland-kde.sh install-anland-gnome.sh install-anland-next.sh
     install-anland-niri.sh install-anland-hyprland.sh install-anland-mango.sh
     install-anland-denial.sh install-zygone-compositor.sh
 )
 declare -a REQUIRED_LIBRARIES=(
-    operation-common.sh anland-common.sh anland-archive-common.sh anland-compositor-common.sh
+    operation-common.sh gpu-common.sh anland-common.sh anland-archive-common.sh anland-compositor-common.sh
 )
 declare -A REGISTERED_ROOTS=()
 
@@ -65,6 +66,8 @@ asset_metadata() {
     MODE=0755
     case "$name" in
         install-tui.sh) ROLE=bootstrap; TARGET=- ;;
+        droidspaces-gpu-init.sh) ROLE=libexec; TARGET="/usr/local/libexec/droidspaces/gpu-init" ;;
+        droidspaces-gpu-session.sh) ROLE=libexec; TARGET="/usr/local/libexec/droidspaces/gpu-session-exec" ;;
         droidspaces-tui.sh|droidspaces-gpu.sh|droidspaces-zygone.sh) ROLE=tui; TARGET="/usr/local/bin/${name%.sh}" ;;
         droidspaces-video.sh) ROLE=tui; TARGET="/usr/local/bin/$name" ;;
         *) ROLE=installer; TARGET="/usr/local/sbin/${name%.sh}" ;;

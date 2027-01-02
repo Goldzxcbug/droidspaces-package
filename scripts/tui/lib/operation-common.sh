@@ -146,13 +146,15 @@ ds_operation_backup() {
 }
 
 ds_operation_snapshot_installer_config() {
-    local path
-    for path in "${DESKTOP_CONFIG:-/etc/droidspaces-desktop.conf}" \
-        /etc/dnf/dnf.conf /etc/pacman.conf /etc/apt/preferences.d/hold-anland-package \
+    local path root
+    root="${DROIDSPACES_SYSTEM_ROOT:-/}"
+    root="${root%/}"
+    for path in "${DESKTOP_CONFIG:-$root/etc/droidspaces-desktop.conf}" \
+        "$root/etc/dnf/dnf.conf" "$root/etc/pacman.conf" "$root/etc/apt/preferences.d/hold-anland-package" \
         "${APT_HOLD_STATE:-}" "${PACMAN_PACKAGE_STATE:-}" \
-        "${COMPONENT_STATE_DIR:-/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.version" \
-        "${COMPONENT_STATE_DIR:-/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.packages.tsv" \
-        "${COMPONENT_STATE_DIR:-/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.files.sha256"; do
+        "${COMPONENT_STATE_DIR:-$root/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.version" \
+        "${COMPONENT_STATE_DIR:-$root/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.packages.tsv" \
+        "${COMPONENT_STATE_DIR:-$root/var/lib/droidspaces-tui/components}/$DS_OP_COMPONENT.files.sha256"; do
         [[ -n "$path" ]] || continue
         ds_operation_backup "$path"
     done

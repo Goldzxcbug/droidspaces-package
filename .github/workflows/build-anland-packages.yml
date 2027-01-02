@@ -208,6 +208,8 @@ permissions:
 
 jobs:
   select:
+    permissions:
+      contents: read
     name: 解析本次构建的软件包
     runs-on: ubuntu-26.04
     outputs:
@@ -267,6 +269,19 @@ jobs:
             zygone_hyprland="${ZYGONE_HYPRLAND_INPUT:-false}"
             zygone_mango="${ZYGONE_MANGO_INPUT:-false}"
             zygone_denial="${ZYGONE_DENIAL_INPUT:-false}"
+          fi
+
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/verify/* || "$EVENT_NAME" != workflow_dispatch ]]; then
+              echo "仅允许 main 或手动触发的 verify/ 分支构建。" >&2
+              exit 1
+            fi
+            # Session 与 Zygone 有独立发布流程，不参与 Anland 验证。
+            session=false
+            zygone_niri=false
+            zygone_hyprland=false
+            zygone_mango=false
+            zygone_denial=false
           fi
 
           enabled=()
@@ -422,6 +437,8 @@ jobs:
   # Anland KDE Wayland（kwin + Xwayland）
   # ==========================================================================
   prepare-kde:
+    permissions:
+      contents: read
     name: 解析 Anland KDE 源码版本
     needs: select
     if: ${{ needs.select.outputs.kde == 'true' }}
@@ -454,11 +471,11 @@ jobs:
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
           echo "构建目标：$targets"
 
-      - name: 要求从 main 分支触发
+      - name: 检查构建分支（验证分支只上传 Actions 产物）
         shell: bash
         run: |
-          if [ "$GITHUB_REF_NAME" != main ]; then
-            echo "此工作流必须从 main 分支触发。" >&2
+          if [[ "$GITHUB_REF" != refs/heads/main && !( "$GITHUB_REF" == refs/heads/verify/* && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+            echo "仅允许 main 或手动触发的 verify/ 分支构建。" >&2
             exit 1
           fi
 
@@ -494,6 +511,8 @@ jobs:
           echo "已将 $ANLAND_REPO @ $ANLAND_REF 解析为 $anland_commit"
 
   build-kde:
+    permissions:
+      contents: read
     name: 构建 KDE ${{ matrix.target }} 软件包
     needs: prepare-kde
     runs-on: ubuntu-24.04-arm
@@ -774,6 +793,15 @@ jobs:
               esac
               xwayland_package="$(find /tmp/kde-packages -type f -name "$xwayland_pattern" -print -quit)"
               [ -n "$xwayland_package" ] || { echo "缺少 patched Xwayland 包" >&2; exit 1; }
+              if [[ $BUILD_TARGET == Debian13 ]]; then
+                startup=/tmp/anland/producers/common/startup
+                source "$startup/debian13-packaging.sh"
+                kwin_core="$(find /tmp/kde-packages -type f -name 'libkwin6_*.deb' -print -quit)"
+                anland_verify_session_deb "$kwin_core" libkwin6 || exit 1
+                anland_verify_session_deb "$kwin_package" kwin-wayland "$startup/gpu-profile.sh" \
+                  /tmp/anland/producers/kde/Debian13_v5/startup.sh || exit 1
+                anland_verify_session_deb "$xwayland_package" xwayland || exit 1
+              fi
               printf '%s\n' "$kwin_version" > /tmp/kde-packages/.kwin-version
           ANLAND_BUILD
 
@@ -840,7 +868,7 @@ jobs:
   release-kde:
     name: 更新 Anland KDE 滚动发布
     needs: [prepare-kde, build-kde]
-    if: ${{ always() && !cancelled() && needs.prepare-kde.result == 'success' }}
+    if: ${{ github.ref == 'refs/heads/main' && always() && !cancelled() && needs.prepare-kde.result == 'success' }}
     runs-on: ubuntu-26.04
     # 固定发布会被原地重写，必须串行更新。三条流水线各自独立分组，
     # 因此 KDE 的发布排队时不会阻塞 GNOME 与 session 的发布。
@@ -1422,6 +1450,8 @@ jobs:
   # Anland GNOME Wayland（Mutter + patched Xwayland）
   # ==========================================================================
   prepare-gnome:
+    permissions:
+      contents: read
     name: 解析 Anland GNOME 源码版本
     needs: select
     if: ${{ needs.select.outputs.gnome == 'true' }}
@@ -1454,11 +1484,11 @@ jobs:
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
           echo "构建目标：$targets"
 
-      - name: 要求从 main 分支触发
+      - name: 检查构建分支（验证分支只上传 Actions 产物）
         shell: bash
         run: |
-          if [ "$GITHUB_REF_NAME" != main ]; then
-            echo "此工作流必须从 main 分支触发。" >&2
+          if [[ "$GITHUB_REF" != refs/heads/main && !( "$GITHUB_REF" == refs/heads/verify/* && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+            echo "仅允许 main 或手动触发的 verify/ 分支构建。" >&2
             exit 1
           fi
 
@@ -1494,6 +1524,8 @@ jobs:
           echo "已将 $ANLAND_REPO @ $ANLAND_REF 解析为 $anland_commit"
 
   build-gnome:
+    permissions:
+      contents: read
     name: 构建 GNOME ${{ matrix.target }} 软件包
     needs: prepare-gnome
     runs-on: ubuntu-24.04-arm
@@ -1803,7 +1835,7 @@ jobs:
   release-gnome:
     name: 更新 Anland GNOME 滚动发布
     needs: [prepare-gnome, build-gnome]
-    if: ${{ always() && !cancelled() && needs.prepare-gnome.result == 'success' }}
+    if: ${{ github.ref == 'refs/heads/main' && always() && !cancelled() && needs.prepare-gnome.result == 'success' }}
     runs-on: ubuntu-26.04
     # 固定发布会被原地重写，必须串行更新。三条流水线各自独立分组，
     # 因此 GNOME 的发布排队时不会阻塞 KDE 与 session 的发布。
@@ -2566,7 +2598,7 @@ jobs:
   release-session:
     name: 更新 Anland Next session 滚动发布
     needs: [prepare-session, build-session]
-    if: ${{ always() && !cancelled() && needs.prepare-session.result == 'success' }}
+    if: ${{ github.ref == 'refs/heads/main' && always() && !cancelled() && needs.prepare-session.result == 'success' }}
     runs-on: ubuntu-26.04
     # 固定发布会被原地重写，必须串行更新。三条流水线各自独立分组，
     # 因此 session 的发布排队时不会阻塞 KDE 与 GNOME 的发布。

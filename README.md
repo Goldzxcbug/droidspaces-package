@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- |
 | Wayland 桌面组件（Anland：KDE / GNOME / Niri / Hyprland / Mango / Denial；Zygone：Niri / Hyprland / Mango / Denial） | `anland-<组件>-packages`（固定 Tag 保持不变） | Anland：Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM；Zygone：Niri（Ubuntu 26.04 / Debian 13）、Hyprland（Fedora 43/44/45）、Mango（全 6 发行版）、Denial（全 6 发行版，`winit` 嵌套 Wayland 后端） | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-*.sh`、`install-zygone-compositor.sh` |
 | Next Session Wayland | `anland-session-packages`（固定 Tag 保持不变） | Ubuntu 26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每日 08:00（UTC+8）/ 手动 | `Gold-bug-tui.tar.gz` 中的 `install-anland-next.sh` |
-| Mesa + 视频编解码（VA-API） | `mesa-for-android-container` | Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | `install-mesa.sh` |
+| GPU Mesa 驱动（高通 Adreno / 天玑 Mali）+ 视频编解码（VA-API） | `mesa-for-android-container`（统一标签） | Adreno（lfdevs）：Debian 12/13、Ubuntu 24.04/25.10（历史版本）/26.04、Fedora 43/44/45、Arch Linux ARM；Mali（lfdevs + Alhkxsj）：Debian 13 ARM64 | 手动 | `install-mesa.sh` |
 | Hangover Wine | `hangover-wine-packages` | Ubuntu 24.04/25.10/26.04、Debian 13、Fedora 43/44/45、Arch Linux ARM | 每周日 10:00（UTC+8）/ 手动 | `install-hangover-wine.sh` |
 | Wine 开源替代字体 | `winefonts` | 通用（与发行版无关） | 本地脚本发布 | `install-winefonts.sh` |
 | Mission Center 系统监控器 | `mission-center-packages` | Debian 13、Ubuntu 25.10/26.04、Fedora 43/44/45、Arch Linux ARM | 手动 | 直接下载 `.deb` / `.rpm` / `.pkg.tar.zst` 或 `install-mission-center.sh` / `dstui` |
@@ -22,7 +22,7 @@
 | 工作流 / 脚本 | 说明 | 默认源码来源 |
 | --- | --- | --- |
 | **构建 Wayland 桌面软件包**（`build-anland-packages.yml` + `build-anland-compositor.yml` + `build-zygone-compositor.yml`） | Anland 七条流水线与 Zygone 合成器四条流水线独立并行构建（`zygone-denial` 复用 `anland-denial-packages` 中的预编译 Flutter 引擎与 Shell 资产），复用同一批固定 Release Tag（`anland-*-packages` / `anland-session-packages`，标签名保持不变）。Anland 合成器资产与 Zygone 资产（`zygone-<组件>-*`、`zygone-<组件>-manifest`、`zygone-<组件>-SHA256SUMS`）在同一 Release 内独立共存，通过 `scripts/merge-release-notes.py` 的标记区块互不覆盖；Anland 包包含配套 patched Xwayland，Zygone 包不修改或替换系统 Xwayland。 | Anland 桌面组件：`https://github.com/SuperTurtleDev/anland.git` 的 `legacy` 分支；Next session：`main` 分支；Zygone 合成器：上游 `niri-wm/niri` + `xwayland-satellite`、`hyprwm/Hyprland` 栈 + `xdg-desktop-portal-hyprland`、`DreamMaoMao/mango` + `wlroots`（启用 `wayland,drm,libinput`）+ `scenefx`、`denialwm/denial` + `patches/denial-winit/`（`--backend winit`）。 |
-| **分发 Mesa for Android Container**（`distribute-mesa.yml`） | 按版本号去重分发上游 Mesa 资产（保留所选版本及此前最多两个不同版本号），可选补充构建上游未提供的 Debian 12（bookworm）ARM64 资产（默认跳过并复用上次发布），同时同步 `msm_drm_drv_video.so` VA-API 驱动，生成 `mesa-distribution-manifest` 与 `mesa-versions-manifest`。 | Mesa：`https://github.com/lfdevs/mesa-for-android-container`；媒体解码：`https://github.com/Goldzxcbug/droidspaces-media-decode`。 |
+| **分发 GPU Mesa 驱动 (Adreno / Mali)**（`distribute-mesa.yml`） | 统一发布至 `mesa-for-android-container` 滚动标签并采用清晰命名规范：高通 Adreno（`Adreno-lfdevs_<版本>_<发行版>_arm64.*`，按版本号去重保留所选及此前最多两个不同版本号，可选编译或复用 Debian 12 ARM64 包）、天玑 Mali 双驱动隔离包（`Mali-lfdevs_<版本>_debian13_arm64.tar.gz` 与 `Mali-Alhkxsj_<版本>_{vulkan,gl}_debian13_arm64.deb`，Alhkxsj 支持优先复用上游 Release 或自动/强制从源码构建）以及 `msm_drm_drv_video.so` VA-API 驱动，生成 `mesa-distribution-manifest`、`mesa-versions-manifest` 与 `mali-kbase-distribution-manifest`。 | 高通 Adreno：`https://github.com/lfdevs/mesa-for-android-container`；天玑 Mali：`lfdevs/mesa-for-android-container` PR #153 与 `https://github.com/Alhkxsj/mesa`；媒体解码：`https://github.com/Goldzxcbug/droidspaces-media-decode`。 |
 | **构建 Hangover Wine 软件包**（`build-wine.yml`） | 仅从 `main` 运行，支持全部平台或单个平台。构建成功后更新滚动发布与 `hangover-wine-manifest`，可选同步 CNB。版本和组件提交取自源码的 `version.env` 与子模块。 | `https://github.com/Goldzxcbug/hangover.git` 的 `droidspaces` 分支。 |
 | **构建 Mission Center 软件包**（`build-mission-center.yml`） | 在目标发行版容器内原生编译并直接发布可安装的 `.deb` / `.rpm` / `.pkg.tar.zst` 原生包、独立 `install-mission-center.sh` 与 `mission-center-manifest`。 | `https://github.com/Goldzxcbug/mission-center.git` 的 `main` 分支（含容器与移动端 SoC 硬件适配）。 |
 | **Wine 开源替代字体**（`scripts/prepare-winefonts.sh`、`scripts/publish-winefonts.sh`） | 在本地从开源字体目录打包最高压缩率 `tar.xz`、校验 `FONT-LICENSES.tsv` 许可证清单，并发布 `winefonts` Release 与 `winefonts-manifest`。 | 由本地字体目录及 `FONT-LICENSES.tsv` 指定。 |
@@ -32,8 +32,6 @@
 | **清理过期 Actions 运行记录**（`cleanup-actions.yml`） | 按保留天数清理已完成的工作流运行记录与关联 artifact，默认 `dry_run: true`。 | — |
 
 手动运行构建工作流时可按输入参数覆盖源码仓库或 ref。新增 Anland producer 配方、`producers/common/` 或共享源码修改应先提交并推送到所选 ref；Actions 从该远端提交读取源码和检查配方。
-
-Hangover 来源迁移、测试路径、正式切换与回滚手册见 [docs/hangover-goldzxcbug.md](docs/hangover-goldzxcbug.md)。
 
 ## 安装与发布约定
 

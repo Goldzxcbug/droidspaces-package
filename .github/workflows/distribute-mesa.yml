@@ -1,21 +1,30 @@
-# Mesa 源仓库：https://github.com/lfdevs/mesa-for-android-container
-# 上游 Releases：https://github.com/lfdevs/mesa-for-android-container/releases
-# 媒体解码源仓库：https://github.com/Goldzxcbug/droidspaces-media-decode
-# 本工作流不修改上游 Mesa 资产内容，仅补充构建上游未提供的 Debian 12 (bookworm) arm64 资产。
+# GPU Mesa 驱动统一分发工作流（统一发布到 mesa-for-android-container 滚动标签）
+# - 高通 Adreno（作者 lfdevs）：https://github.com/lfdevs/mesa-for-android-container
+#   命名规范：Adreno-lfdevs_<version>_<distro>_arm64.<ext>
+#   不修改上游 Mesa 资产内容，仅补充构建上游未提供的 Debian 12 (bookworm) ARM64 资产。
+# - 天玑 Mali（作者 lfdevs PR #153 / Alhkxsj）：
+#   * lfdevs：Mali-lfdevs_<version>_debian13_arm64.tar.gz
+#   * Alhkxsj：Mali-Alhkxsj_<version>_vulkan_debian13_arm64.deb + Mali-Alhkxsj_<version>_gl_debian13_arm64.deb
+# - 高通媒体解码驱动（VA-API）：https://github.com/Goldzxcbug/droidspaces-media-decode
+#
+# 发布顺序要求（Debian 13 通用 RootFS 镜像构建前必读）：
+# 1. 请先运行本工作流，并同时保持 distribute_qualcomm=true 与 distribute_mali_kbase=true（默认值），
+#    确保高通 Adreno 与天玑 Mali 双驱动均已统一发布到 mesa-for-android-container 标签。
+# 2. 待本工作流发布并校验完成后，再触发 Debian 13 通用 RootFS 镜像构建，以保证镜像内置资产与清单一致。
 
-name: 分发 Mesa for Android Container
-run-name: 分发 Mesa ${{ inputs.upstream_tag || '最新正式 Release' }}
+name: 分发 GPU Mesa 驱动 (Adreno / Mali)
+run-name: 分发 GPU Mesa (${{ inputs.upstream_tag || '最新正式版' }})
 
 on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: 可选的上游 mesa-* 正式 Release tag；留空自动选择最新正式 Release；同一版本号只取最新构建
+        description: 高通 Adreno (lfdevs) 上游 mesa-* 正式 Release 标签；留空自动选择最新正式版（同版本号只取最新构建）
         required: false
         type: string
         default: ''
       skip_debian12_build:
-        description: 跳过 Debian 12 ARM64 构建，复用上一次滚动发布的 Debian 12 包
+        description: 高通 Adreno (lfdevs) 跳过 Debian 12 ARM64 编译，复用上次滚动发布的 Debian 12 包
         required: true
         type: boolean
         default: true
@@ -24,6 +33,31 @@ on:
         required: true
         type: boolean
         default: true
+      distribute_qualcomm:
+        description: 分发高通 Adreno (lfdevs) Mesa 与媒体解码驱动（统一发布至 mesa-for-android-container）
+        required: false
+        type: boolean
+        default: true
+      distribute_mali_kbase:
+        description: 分发天玑 Mali (lfdevs + Alhkxsj) 双驱动隔离包（统一发布至 mesa-for-android-container）
+        required: false
+        type: boolean
+        default: true
+      mali_lfdevs_commit:
+        description: 天玑 Mali (lfdevs PR #153) 固定提交哈希（40 位小写十六进制）
+        required: false
+        type: string
+        default: c14ada1e1732b174ca6ad4394f1572b7da081626
+      mali_alhkxsj_tag:
+        description: 天玑 Mali (Alhkxsj/mesa) 发布标签、分支或 40 位提交哈希
+        required: false
+        type: string
+        default: kbase-20261208
+      mali_alhkxsj_build_from_source:
+        description: 天玑 Mali (Alhkxsj) 强制从源码构建（关闭时优先复用上游 Release，缺失或传入提交哈希时自动源码构建）
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,12 +72,15 @@ env:
   UPSTREAM_RELEASES_URL: https://github.com/lfdevs/mesa-for-android-container/releases
   MEDIA_REPOSITORY: Goldzxcbug/droidspaces-media-decode
   MEDIA_URL: https://github.com/Goldzxcbug/droidspaces-media-decode
+  ALHKXSJ_REPOSITORY: Alhkxsj/mesa
+  ALHKXSJ_URL: https://github.com/Alhkxsj/mesa
   DISTRIBUTION_TAG: mesa-for-android-container
   MANIFEST_NAME: mesa-distribution-manifest
 
 jobs:
   resolve:
-    name: 解析上游 Release
+    name: 解析高通 Adreno 上游 Release
+    if: ${{ inputs.distribute_qualcomm }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     outputs:
@@ -132,7 +169,9 @@ jobs:
             | if length == 1 then .[0]
               else error("上游 Release 缺少唯一的 debian_trixie_arm64.tar.gz 资产") end
           ' "$mesa_metadata")"
-          bookworm_asset="${trixie_asset%_debian_trixie_arm64.tar.gz}_debian_bookworm_arm64.tar.gz"
+          mesa_ver="${trixie_asset#mesa-for-android-container_}"
+          mesa_ver="${mesa_ver%_debian_trixie_arm64.tar.gz}"
+          bookworm_asset="Adreno-lfdevs_${mesa_ver}_debian12_arm64.tar.gz"
 
           gh api "repos/$MEDIA_REPOSITORY/releases/latest" > "$media_metadata"
           jq -e '
@@ -173,9 +212,9 @@ jobs:
           retention-days: 1
 
   build-debian-bookworm:
-    name: 构建 Debian 12 (bookworm) arm64 Mesa
+    name: 构建高通 Adreno (lfdevs) Debian 12
     needs: resolve
-    if: ${{ !inputs.skip_debian12_build }}
+    if: ${{ inputs.distribute_qualcomm && !inputs.skip_debian12_build }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     container:
@@ -319,36 +358,601 @@ jobs:
           path: ${{ runner.temp }}/mesa-bookworm-out/${{ needs.resolve.outputs.bookworm_asset }}
           retention-days: 1
 
+  build-mali-lfdevs:
+    name: 构建天玑 Mali (lfdevs) Debian 13
+    if: ${{ inputs.distribute_mali_kbase }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    container:
+      image: debian:trixie-slim
+      options: --privileged --user root
+    outputs:
+      lfdevs_asset: ${{ steps.package.outputs.lfdevs_asset }}
+      lfdevs_version: ${{ steps.package.outputs.lfdevs_version }}
+      lfdevs_commit: ${{ steps.package.outputs.lfdevs_commit }}
+      lfdevs_depends: ${{ steps.package.outputs.lfdevs_depends }}
+      lfdevs_build_mode: ${{ steps.package.outputs.lfdevs_build_mode }}
+    steps:
+      - name: 验证提交哈希参数
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ inputs.mali_lfdevs_commit || 'c14ada1e1732b174ca6ad4394f1572b7da081626' }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "mali_lfdevs_commit 必须是 40 位小写十六进制提交哈希：$COMMIT_SHA" >&2
+            exit 1
+          }
+
+      - name: 安装 Debian 13 构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+          apt-get update
+          apt-get build-dep -y mesa
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils git ccache cmake meson ninja-build pkg-config \
+            flex bison python3-mako python3-yaml python3-packaging \
+            libxfixes-dev libarchive-dev libva-dev libdrm-dev libglvnd-dev \
+            libwayland-dev libwayland-bin libwayland-egl-backend-dev \
+            spirv-tools glslang-tools jq file binutils gh
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: /root/.ccache
+          key: mesa-mali-lfdevs-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mali_lfdevs_commit || 'c14ada1e1732b174ca6ad4394f1572b7da081626' }}-${{ github.run_id }}
+          restore-keys: |
+            mesa-mali-lfdevs-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mali_lfdevs_commit || 'c14ada1e1732b174ca6ad4394f1572b7da081626' }}-
+            mesa-mali-lfdevs-ccache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: 配置 ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR=/root/.ccache
+          ccache --max-size=2G
+          ccache --zero-stats
+          ccache --show-stats
+
+      - name: 从固定提交获取并构建 lfdevs PR #153 Mesa
+        id: build_lfdevs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ inputs.mali_lfdevs_commit || 'c14ada1e1732b174ca6ad4394f1572b7da081626' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR=/root/.ccache
+          export PATH="/usr/lib/ccache:$PATH"
+
+          short_sha="${COMMIT_SHA:0:12}"
+          asset_name="Mali-lfdevs_pr153-${short_sha}_debian13_arm64.tar.gz"
+          out_dir="$RUNNER_TEMP/mali-lfdevs-out"
+          rm -rf "$out_dir" /tmp/mesa-lfdevs-src /tmp/mesa-lfdevs-stage
+          mkdir -p "$out_dir" /tmp/mesa-lfdevs-src /tmp/mesa-lfdevs-stage
+
+          # 上游 PR CI 产物通常超过保留期；若未过期则优先验证并使用，否则按固定提交重建。
+          used_ci_artifact=false
+          build_mode="source-build"
+          run_id="$(gh api "repos/lfdevs/mesa-for-android-container/actions/runs?head_sha=$COMMIT_SHA&status=success&per_page=10" \
+            --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
+          if [[ -n "$run_id" ]]; then
+            art_url="$(gh api "repos/lfdevs/mesa-for-android-container/actions/runs/$run_id/artifacts" \
+              --jq '.artifacts[] | select(.expired == false and (.name | test("debian.*trixie.*arm64|trixie"; "i"))) | .archive_download_url' \
+              2>/dev/null | head -n 1 || true)"
+            if [[ -n "$art_url" ]]; then
+              echo "发现未过期的 lfdevs CI 产物，正在下载校验..."
+              if curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$art_url" -o /tmp/lfdevs-ci.zip && \
+                 python3 -c 'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); z.extractall(sys.argv[2])' /tmp/lfdevs-ci.zip /tmp/mesa-lfdevs-stage && \
+                 find /tmp/mesa-lfdevs-stage -name '*.tar.gz' -print -quit | grep -q .; then
+                ci_tar="$(find /tmp/mesa-lfdevs-stage -name '*.tar.gz' -print -quit)"
+                cp -f -- "$ci_tar" "$out_dir/$asset_name"
+                used_ci_artifact=true
+                build_mode="ci-artifact"
+              fi
+              rm -rf /tmp/lfdevs-ci.zip /tmp/mesa-lfdevs-stage/*
+            fi
+          fi
+
+          if [[ "$used_ci_artifact" == false ]]; then
+            echo "上游 CI 产物已过期或不可用，按固定提交 $COMMIT_SHA 重建..."
+            git init --quiet /tmp/mesa-lfdevs-src
+            git -C /tmp/mesa-lfdevs-src remote add origin https://github.com/lfdevs/mesa-for-android-container.git
+            if ! git -C /tmp/mesa-lfdevs-src fetch --quiet --depth=1 origin "$COMMIT_SHA"; then
+              git -C /tmp/mesa-lfdevs-src fetch --quiet --depth=1 origin "pull/153/head"
+            fi
+            git -C /tmp/mesa-lfdevs-src checkout --quiet --detach "$COMMIT_SHA"
+            [[ "$(git -C /tmp/mesa-lfdevs-src rev-parse HEAD)" == "$COMMIT_SHA" ]] || {
+              echo "lfdevs 源码提交不匹配。" >&2
+              exit 1
+            }
+
+            cd /tmp/mesa-lfdevs-src
+            meson_opts=(
+              --prefix=/usr
+              --wrap-mode=default
+              -Dplatforms=x11,wayland
+              -Dgallium-drivers=zink,llvmpipe
+              -Dvulkan-drivers=panfrost
+              -Dvulkan-layers=
+              -Degl=enabled
+              -Dgles2=enabled
+              -Dglvnd=enabled
+              -Dglx=dri
+              -Dlibunwind=disabled
+              -Dintel-rt=disabled
+              -Dmicrosoft-clc=disabled
+              -Dvalgrind=disabled
+              -Dgles1=disabled
+              -Dbuildtype=release
+              -Dc_args=-Wno-error=missing-prototypes
+            )
+            meson setup build/ "${meson_opts[@]}"
+            ninja -C build/
+            ccache --show-stats
+            DESTDIR=/tmp/mesa-lfdevs-stage meson install -C build/
+            tar --owner=0 --group=0 --numeric-owner -zcf "$out_dir/$asset_name" -C /tmp/mesa-lfdevs-stage .
+          fi
+
+          # 校验构建出的隔离包内确实含有 AArch64 Vulkan ICD JSON 与 PanVK 导出符号
+          verify_dir="$(mktemp -d)"
+          tar -xzf "$out_dir/$asset_name" -C "$verify_dir"
+          icd_json="$(find "$verify_dir" -type f -path '*/vulkan/icd.d/*.json' | head -n 1 || true)"
+          [[ -n "$icd_json" ]] || { echo "lfdevs 构建产物缺少 /vulkan/icd.d/*.json" >&2; exit 1; }
+          icd_lib="$(find "$verify_dir" -type f -name 'libvulkan_pan*.so*' | head -n 1 || true)"
+          [[ -n "$icd_lib" ]] || { echo "lfdevs 构建产物缺少 libvulkan_pan*.so" >&2; exit 1; }
+          file -L "$icd_lib" | grep -q 'ARM aarch64' || { echo "lfdevs 产物非 ARM aarch64: $icd_lib" >&2; exit 1; }
+          nm -D --defined-only "$icd_lib" | grep -Eq '(^|[[:space:]])vk_icdGetInstanceProcAddr($|@)' || {
+            echo "lfdevs ICD 缺少导出符号 vk_icdGetInstanceProcAddr: $icd_lib" >&2
+            exit 1
+          }
+          rm -rf "$verify_dir"
+
+          echo "lfdevs_asset=$asset_name" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_version=pr153-${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_commit=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_depends=libdrm2,libglvnd0,libwayland-client0,libx11-6,libxcb1" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_build_mode=$build_mode" >> "$GITHUB_OUTPUT"
+
+      - name: 记录 lfdevs 输出
+        id: package
+        shell: bash
+        run: |
+          echo "lfdevs_asset=${{ steps.build_lfdevs.outputs.lfdevs_asset }}" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_version=${{ steps.build_lfdevs.outputs.lfdevs_version }}" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_commit=${{ steps.build_lfdevs.outputs.lfdevs_commit }}" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_depends=${{ steps.build_lfdevs.outputs.lfdevs_depends }}" >> "$GITHUB_OUTPUT"
+          echo "lfdevs_build_mode=${{ steps.build_lfdevs.outputs.lfdevs_build_mode }}" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 lfdevs Mali 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-mali-lfdevs
+          path: ${{ runner.temp }}/mali-lfdevs-out/${{ steps.package.outputs.lfdevs_asset }}
+          retention-days: 1
+
+  build-mali-alhkxsj:
+    name: 构建天玑 Mali (Alhkxsj) Debian 13
+    if: ${{ inputs.distribute_mali_kbase }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    container:
+      image: debian:trixie-slim
+      options: --privileged --user root
+    outputs:
+      alhkxsj_vk_asset: ${{ steps.package.outputs.alhkxsj_vk_asset }}
+      alhkxsj_gl_asset: ${{ steps.package.outputs.alhkxsj_gl_asset }}
+      alhkxsj_version: ${{ steps.package.outputs.alhkxsj_version }}
+      alhkxsj_ref: ${{ steps.package.outputs.alhkxsj_ref }}
+      alhkxsj_build_mode: ${{ steps.package.outputs.alhkxsj_build_mode }}
+    steps:
+      - name: 验证 Alhkxsj 引用参数
+        shell: bash
+        env:
+          ALHKXSJ_REF: ${{ inputs.mali_alhkxsj_tag || 'kbase-20261208' }}
+        run: |
+          set -euo pipefail
+          [[ "$ALHKXSJ_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/+~-]{0,127}$ && "$ALHKXSJ_REF" != *..* ]] || {
+            echo "mali_alhkxsj_tag 必须是合法的 git tag/branch 或 40 位提交哈希：$ALHKXSJ_REF" >&2
+            exit 1
+          }
+
+      - name: 安装 Debian 13 构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+          apt-get update
+          apt-get build-dep -y mesa
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils git ccache cmake meson ninja-build pkg-config \
+            flex bison python3-mako python3-yaml python3-packaging \
+            libxfixes-dev libarchive-dev libva-dev libdrm-dev libglvnd-dev \
+            libwayland-dev libwayland-bin libwayland-egl-backend-dev \
+            spirv-tools glslang-tools jq file binutils dpkg-dev gh
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: /root/.ccache
+          key: mesa-mali-alhkxsj-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mali_alhkxsj_tag || 'kbase-20261208' }}-${{ github.run_id }}
+          restore-keys: |
+            mesa-mali-alhkxsj-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mali_alhkxsj_tag || 'kbase-20261208' }}-
+            mesa-mali-alhkxsj-ccache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: 配置 ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR=/root/.ccache
+          ccache --max-size=2G
+          ccache --zero-stats
+          ccache --show-stats
+
+      - name: 获取上游双包或源码构建 Alhkxsj Mesa
+        id: build_alhkxsj
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALHKXSJ_REF: ${{ inputs.mali_alhkxsj_tag || 'kbase-20261208' }}
+          BUILD_FROM_SOURCE: ${{ inputs.mali_alhkxsj_build_from_source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR=/root/.ccache
+          export PATH="/usr/lib/ccache:$PATH"
+
+          out_dir="$RUNNER_TEMP/mali-alhkxsj-out"
+          upstream_dir="$RUNNER_TEMP/mali-alhkxsj-upstream"
+          alhkxsj_meta="$RUNNER_TEMP/alhkxsj-release.json"
+          rm -rf "$out_dir" "$upstream_dir" /tmp/mesa-alhkxsj-src /tmp/mesa-alhkxsj-stage \
+            /tmp/deb-panvk-vulkan /tmp/deb-panfrost-zink-gl
+          mkdir -p "$out_dir" "$upstream_dir"
+
+          used_upstream_release=false
+          build_mode="source-build"
+          alhkxsj_ver=""
+          alhkxsj_resolved_ref="$ALHKXSJ_REF"
+          vk_asset=""
+          gl_asset=""
+
+          # 模式 1：未要求强制源码构建且引用非 40 位提交哈希时，优先复用上游预编译双 .deb
+          if [[ "$BUILD_FROM_SOURCE" != true ]] && [[ ! "$ALHKXSJ_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "尝试从上游 Release 获取 Alhkxsj 预编译双包：$ALHKXSJ_REPOSITORY ($ALHKXSJ_REF)"
+            if gh api "repos/$ALHKXSJ_REPOSITORY/releases/tags/$ALHKXSJ_REF" > "$alhkxsj_meta" 2>/dev/null && \
+               jq -e '
+                 ([.assets[]? | select(.name == "panvk-vulkan-debian13-arm64.deb" and ((.digest // "") | test("^sha256:[0-9A-Fa-f]{64}$")) and (.size > 0))] | length) == 1 and
+                 ([.assets[]? | select(.name == "panfrost-zink-gl-debian13-arm64.deb" and ((.digest // "") | test("^sha256:[0-9A-Fa-f]{64}$")) and (.size > 0))] | length) == 1
+               ' "$alhkxsj_meta" >/dev/null 2>&1; then
+              upstream_vk="panvk-vulkan-debian13-arm64.deb"
+              upstream_gl="panfrost-zink-gl-debian13-arm64.deb"
+              gh release download "$ALHKXSJ_REF" --repo "$ALHKXSJ_REPOSITORY" --dir "$upstream_dir" \
+                --pattern "$upstream_vk" --pattern "$upstream_gl"
+
+              for pkg in "$upstream_vk" "$upstream_gl"; do
+                pkg_path="$upstream_dir/$pkg"
+                [[ -s "$pkg_path" ]] || { echo "上游 Alhkxsj 资产缺失或为空：$pkg" >&2; exit 1; }
+                expected_digest="$(jq -er --arg n "$pkg" '.assets[] | select(.name == $n) | .digest' "$alhkxsj_meta")"
+                expected_size="$(jq -er --arg n "$pkg" '.assets[] | select(.name == $n) | .size' "$alhkxsj_meta")"
+                expected_sha="${expected_digest#sha256:}"
+                actual_sha="$(sha256sum "$pkg_path" | awk '{print $1}')"
+                actual_size="$(stat -c '%s' "$pkg_path")"
+                [[ "${actual_sha,,}" == "${expected_sha,,}" && "$actual_size" == "$expected_size" ]] || {
+                  echo "上游 Alhkxsj 资产校验失败：$pkg" >&2
+                  exit 1
+                }
+              done
+
+              vk_arch="$(dpkg-deb -f "$upstream_dir/$upstream_vk" Architecture | tr -d '[:space:]')"
+              gl_arch="$(dpkg-deb -f "$upstream_dir/$upstream_gl" Architecture | tr -d '[:space:]')"
+              vk_ver="$(dpkg-deb -f "$upstream_dir/$upstream_vk" Version | tr -d '[:space:]')"
+              gl_ver="$(dpkg-deb -f "$upstream_dir/$upstream_gl" Version | tr -d '[:space:]')"
+              [[ "$vk_arch" == arm64 && "$gl_arch" == arm64 ]] || {
+                echo "上游 Alhkxsj 双包架构必须为 arm64（vk=$vk_arch, gl=$gl_arch）" >&2
+                exit 1
+              }
+              [[ -n "$vk_ver" && "$vk_ver" == "$gl_ver" && "$vk_ver" =~ ^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}$ ]] || {
+                echo "上游 Alhkxsj 双包版本无效或不一致（vk=$vk_ver, gl=$gl_ver）" >&2
+                exit 1
+              }
+
+              alhkxsj_ver="$vk_ver"
+              asset_ver="$(printf '%s' "$alhkxsj_ver" | tr ':~+' '...')"
+              vk_asset="Mali-Alhkxsj_${asset_ver}_vulkan_debian13_arm64.deb"
+              gl_asset="Mali-Alhkxsj_${asset_ver}_gl_debian13_arm64.deb"
+              [[ "$vk_asset" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$gl_asset" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+                echo "Alhkxsj 资产文件名包含 GitHub Release 不安全字符：$vk_asset / $gl_asset" >&2
+                exit 1
+              }
+              cp -f -- "$upstream_dir/$upstream_vk" "$out_dir/$vk_asset"
+              cp -f -- "$upstream_dir/$upstream_gl" "$out_dir/$gl_asset"
+              used_upstream_release=true
+              build_mode="upstream-release"
+              echo "已校验并复用上游 Alhkxsj 双包：$vk_asset + $gl_asset"
+            else
+              echo "上游 Release 或预编译双包不可用，自动切换为从源码构建..."
+            fi
+          fi
+
+          # 模式 2：源码构建 Alhkxsj Mesa 并严格拆分 Vulkan / GL 双 .deb
+          if [[ "$used_upstream_release" == false ]]; then
+            echo "正在从源码构建 $ALHKXSJ_REPOSITORY ($ALHKXSJ_REF)..."
+            mkdir -p /tmp/mesa-alhkxsj-src /tmp/mesa-alhkxsj-stage
+            git init --quiet /tmp/mesa-alhkxsj-src
+            git -C /tmp/mesa-alhkxsj-src remote add origin "https://github.com/$ALHKXSJ_REPOSITORY.git"
+            if ! git -C /tmp/mesa-alhkxsj-src fetch --quiet --depth=1 origin "$ALHKXSJ_REF"; then
+              git -C /tmp/mesa-alhkxsj-src fetch --quiet --depth=1 origin "refs/tags/$ALHKXSJ_REF" || \
+                git -C /tmp/mesa-alhkxsj-src fetch --quiet --depth=1 origin "refs/heads/$ALHKXSJ_REF"
+            fi
+            git -C /tmp/mesa-alhkxsj-src checkout --quiet --detach FETCH_HEAD
+            commit_sha="$(git -C /tmp/mesa-alhkxsj-src rev-parse HEAD)"
+            if [[ "$ALHKXSJ_REF" =~ ^[0-9a-fA-F]{40}$ && "${commit_sha,,}" != "${ALHKXSJ_REF,,}" ]]; then
+              echo "Alhkxsj 源码提交不匹配：期望 $ALHKXSJ_REF，实际 $commit_sha" >&2
+              exit 1
+            fi
+            short_sha="${commit_sha:0:12}"
+            alhkxsj_resolved_ref="$commit_sha"
+
+            raw_ver="$(tr -d '[:space:]' < /tmp/mesa-alhkxsj-src/VERSION 2>/dev/null || true)"
+            base_ver="$(printf '%s' "$raw_ver" | sed -E 's/-devel$//' | sed -E 's/[^0-9A-Za-z.].*$//')"
+            [[ "$base_ver" =~ ^[0-9] ]] || base_ver="0.${base_ver:-0}"
+            alhkxsj_ver="${base_ver}-alhkxsj.${short_sha}"
+            [[ "$alhkxsj_ver" =~ ^[0-9][0-9A-Za-z.-]{0,63}$ ]] || {
+              echo "生成的 Debian 版本号无效：$alhkxsj_ver" >&2
+              exit 1
+            }
+
+            cd /tmp/mesa-alhkxsj-src
+            meson_opts=(
+              --prefix=/usr
+              --wrap-mode=default
+              -Dplatforms=x11,wayland
+              -Dgallium-drivers=panfrost,zink,llvmpipe
+              -Dvulkan-drivers=panfrost
+              -Dvulkan-layers=
+              -Degl=enabled
+              -Dgles2=enabled
+              -Dglvnd=enabled
+              -Dglx=dri
+              -Dlibunwind=disabled
+              -Dintel-rt=disabled
+              -Dmicrosoft-clc=disabled
+              -Dvalgrind=disabled
+              -Dgles1=disabled
+              -Dbuildtype=release
+              -Dc_args=-Wno-error=missing-prototypes
+            )
+
+            meson_opt_file=""
+            if [[ -f meson.options ]]; then
+              meson_opt_file="meson.options"
+            elif [[ -f meson_options.txt ]]; then
+              meson_opt_file="meson_options.txt"
+            fi
+            if [[ -n "$meson_opt_file" ]]; then
+              panfrost_kmds="$(python3 - "$meson_opt_file" <<'PY'
+          import re, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+          m = re.search(r"option\s*\(\s*'panfrost-kmds'\s*,", text)
+          if not m:
+              sys.exit(0)
+          start = text.find("(", m.start())
+          depth, in_str, esc, end = 0, False, False, len(text)
+          for idx in range(start, len(text)):
+              ch = text[idx]
+              if in_str:
+                  if esc:
+                      esc = False
+                  elif ch == "\\":
+                      esc = True
+                  elif ch == "'":
+                      in_str = False
+              else:
+                  if ch == "'":
+                      in_str = True
+                  elif ch == "(":
+                      depth += 1
+                  elif ch == ")":
+                      depth -= 1
+                      if depth == 0:
+                          end = idx + 1
+                          break
+          block = text[start:end]
+          has_kbase = "'kbase'" in block
+          has_panthor = "'panthor'" in block
+          if has_kbase and has_panthor:
+              print("kbase,panthor")
+          elif has_kbase:
+              print("kbase")
+          PY
+          )"
+              if [[ -n "$panfrost_kmds" ]]; then
+                meson_opts+=("-Dpanfrost-kmds=$panfrost_kmds")
+              fi
+              if grep -q "'gallium-mediafoundation'" "$meson_opt_file" 2>/dev/null; then
+                meson_opts+=(-Dgallium-mediafoundation=disabled)
+              fi
+            fi
+
+            meson setup build/ "${meson_opts[@]}"
+            ninja -C build/
+            ccache --show-stats
+            DESTDIR=/tmp/mesa-alhkxsj-stage meson install -C build/
+
+            # 清理开发文件（头文件、静态库、pkgconfig）
+            rm -rf /tmp/mesa-alhkxsj-stage/usr/include
+            find /tmp/mesa-alhkxsj-stage -type d -name pkgconfig -exec rm -rf {} +
+            find /tmp/mesa-alhkxsj-stage \( -type f -o -type l \) \( -name '*.a' -o -name '*.la' \) -delete
+
+            # 严格拆分 Vulkan 与 GL/Zink 负载：
+            # - panvk-vulkan: 仅含 */vulkan/icd.d/*.json 与 libvulkan*.so*（含符号链接）
+            # - panfrost-zink-gl: 其余全部运行时 .so*、dri/、gbm/、glvnd/egl_vendor.d/、drirc.d/ 等
+            mkdir -p /tmp/deb-panvk-vulkan /tmp/deb-panfrost-zink-gl
+            cp -a /tmp/mesa-alhkxsj-stage/. /tmp/deb-panfrost-zink-gl/
+            while IFS= read -r -d '' vk_entry; do
+              rel="${vk_entry#/tmp/deb-panfrost-zink-gl/}"
+              mkdir -p "/tmp/deb-panvk-vulkan/$(dirname "$rel")"
+              mv -- "$vk_entry" "/tmp/deb-panvk-vulkan/$rel"
+            done < <(find /tmp/deb-panfrost-zink-gl \( -type f -o -type l \) \
+              \( -path '*/vulkan/icd.d/*.json' -o -name 'libvulkan*.so*' \) -print0)
+            find /tmp/deb-panfrost-zink-gl -mindepth 1 -type d -empty -delete
+
+            mkdir -p /tmp/deb-panvk-vulkan/DEBIAN /tmp/deb-panfrost-zink-gl/DEBIAN
+            cat > /tmp/deb-panvk-vulkan/DEBIAN/control <<EOF
+          Package: panvk-vulkan
+          Version: ${alhkxsj_ver}
+          Architecture: arm64
+          Maintainer: Droidspaces <noreply@github.com>
+          Section: libs
+          Priority: optional
+          Depends: libc6, libdrm2, libwayland-client0, libx11-6, libxcb1, panfrost-zink-gl (= ${alhkxsj_ver})
+          Description: Mesa PanVK Vulkan driver for Mali Kbase (Alhkxsj)
+          EOF
+
+            cat > /tmp/deb-panfrost-zink-gl/DEBIAN/control <<EOF
+          Package: panfrost-zink-gl
+          Version: ${alhkxsj_ver}
+          Architecture: arm64
+          Maintainer: Droidspaces <noreply@github.com>
+          Section: libs
+          Priority: optional
+          Depends: libc6, libdrm2, libglvnd0, libwayland-client0, libx11-6, libxcb1, panvk-vulkan (= ${alhkxsj_ver})
+          Description: Mesa Panfrost/Zink OpenGL/EGL/GBM driver for Mali Kbase (Alhkxsj)
+          EOF
+
+            vk_asset="Mali-Alhkxsj_${alhkxsj_ver}_vulkan_debian13_arm64.deb"
+            gl_asset="Mali-Alhkxsj_${alhkxsj_ver}_gl_debian13_arm64.deb"
+            dpkg-deb --root-owner-group --build /tmp/deb-panvk-vulkan "$out_dir/$vk_asset"
+            dpkg-deb --root-owner-group --build /tmp/deb-panfrost-zink-gl "$out_dir/$gl_asset"
+            build_mode="source-build"
+          fi
+
+          # 构建后完整自检（上游复用与源码构建共用）
+          verify_vk="$(mktemp -d)"
+          verify_gl="$(mktemp -d)"
+          dpkg-deb -x "$out_dir/$vk_asset" "$verify_vk"
+          vk_icd_json="$(find "$verify_vk" -type f -path '*/vulkan/icd.d/*.json' | head -n 1 || true)"
+          [[ -n "$vk_icd_json" ]] || { echo "Alhkxsj Vulkan 包缺少 /vulkan/icd.d/*.json" >&2; exit 1; }
+          vk_icd_lib="$(find "$verify_vk" -type f -name 'libvulkan_pan*.so*' | head -n 1 || true)"
+          [[ -n "$vk_icd_lib" ]] || { echo "Alhkxsj Vulkan 包缺少 libvulkan_pan*.so*" >&2; exit 1; }
+          file -L "$vk_icd_lib" | grep -q 'ARM aarch64' || { echo "Alhkxsj Vulkan 产物非 ARM aarch64: $vk_icd_lib" >&2; exit 1; }
+          nm -D --defined-only "$vk_icd_lib" | grep -Eq '(^|[[:space:]])vk_icdGetInstanceProcAddr($|@)' || {
+            echo "Alhkxsj Vulkan ICD 缺少导出符号 vk_icdGetInstanceProcAddr: $vk_icd_lib" >&2
+            exit 1
+          }
+
+          dpkg-deb -x "$out_dir/$gl_asset" "$verify_gl"
+          gl_dri_lib="$(find "$verify_gl" \( -type f -o -type l \) \( -name 'zink_dri.so' -o -name 'panfrost_dri.so' \) | head -n 1 || true)"
+          [[ -n "$gl_dri_lib" ]] || { echo "Alhkxsj GL 包缺少 zink_dri.so 或 panfrost_dri.so" >&2; exit 1; }
+          file -L "$gl_dri_lib" | grep -q 'ARM aarch64' || { echo "Alhkxsj GL 产物非 ARM aarch64: $gl_dri_lib" >&2; exit 1; }
+          rm -rf "$verify_vk" "$verify_gl"
+
+          sha256sum "$out_dir/$vk_asset" "$out_dir/$gl_asset"
+          ls -lh "$out_dir/$vk_asset" "$out_dir/$gl_asset"
+
+          echo "alhkxsj_vk_asset=$vk_asset" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_gl_asset=$gl_asset" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_version=$alhkxsj_ver" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_ref=$alhkxsj_resolved_ref" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_build_mode=$build_mode" >> "$GITHUB_OUTPUT"
+
+      - name: 记录 Alhkxsj 输出
+        id: package
+        shell: bash
+        run: |
+          echo "alhkxsj_vk_asset=${{ steps.build_alhkxsj.outputs.alhkxsj_vk_asset }}" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_gl_asset=${{ steps.build_alhkxsj.outputs.alhkxsj_gl_asset }}" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_version=${{ steps.build_alhkxsj.outputs.alhkxsj_version }}" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_ref=${{ steps.build_alhkxsj.outputs.alhkxsj_ref }}" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_build_mode=${{ steps.build_alhkxsj.outputs.alhkxsj_build_mode }}" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 Alhkxsj Mali 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-mali-alhkxsj
+          path: ${{ runner.temp }}/mali-alhkxsj-out
+          retention-days: 1
+
   distribute:
-    name: 更新 Mesa 滚动发布
+    name: 统一发布 GPU Mesa 滚动 Release
     needs:
       - resolve
       - build-debian-bookworm
+      - build-mali-lfdevs
+      - build-mali-alhkxsj
     if: >-
-      ${{ !cancelled() && needs.resolve.result == 'success' &&
-          (needs.build-debian-bookworm.result == 'success' ||
-           (inputs.skip_debian12_build && needs.build-debian-bookworm.result == 'skipped')) }}
+      ${{ !cancelled() &&
+          (!inputs.distribute_qualcomm ||
+           (needs.resolve.result == 'success' &&
+            (needs.build-debian-bookworm.result == 'success' ||
+             (inputs.skip_debian12_build && needs.build-debian-bookworm.result == 'skipped')))) &&
+          (!inputs.distribute_mali_kbase ||
+           (needs.build-mali-lfdevs.result == 'success' &&
+            needs.build-mali-alhkxsj.result == 'success')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
       - name: 检出分发脚本
         uses: actions/checkout@v6
 
-      - name: 下载解析元数据
+      - name: 校验触发开关、分支与脚本语法
+        env:
+          DISTRIBUTE_QUALCOMM: ${{ inputs.distribute_qualcomm }}
+          DISTRIBUTE_MALI_KBASE: ${{ inputs.distribute_mali_kbase }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DISTRIBUTE_QUALCOMM" != true && "$DISTRIBUTE_MALI_KBASE" != true ]]; then
+            echo "错误：distribute_qualcomm 与 distribute_mali_kbase 不能同时为 false，至少需启用一项。" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" != main ]]; then
+            echo "此工作流必须从 main 分支触发。" >&2
+            exit 1
+          fi
+          bash -n scripts/render-standalone-installer.sh
+          bash -n scripts/tui/lib/operation-common.sh
+          bash -n scripts/tui/lib/gpu-common.sh
+          bash -n scripts/tui/install-mesa.sh
+          bash -n scripts/tui/droidspaces-tui.sh
+          bash -n scripts/tui/droidspaces-gpu-init.sh
+          bash -n scripts/tui/droidspaces-gpu-session.sh
+          bash -n scripts/tui/droidspaces-gpu.sh
+
+      - name: 下载高通解析元数据
+        if: ${{ inputs.distribute_qualcomm }}
         uses: actions/download-artifact@v4
         with:
           name: mesa-resolve-metadata
           path: ${{ runner.temp }}/mesa-resolve-metadata
 
       - name: 下载 Debian 12 构建产物
-        if: ${{ needs.build-debian-bookworm.result == 'success' }}
+        if: ${{ inputs.distribute_qualcomm && needs.build-debian-bookworm.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: mesa-debian-bookworm
           path: ${{ runner.temp }}/mesa-bookworm-out
 
-      - name: 下载并校验分发资产
-        id: assets
+      - name: 下载天玑 Mali (lfdevs) 构建产物
+        if: ${{ inputs.distribute_mali_kbase }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mesa-mali-lfdevs
+          path: ${{ runner.temp }}/mali-kbase-assets
+
+      - name: 下载天玑 Mali (Alhkxsj) 构建产物
+        if: ${{ inputs.distribute_mali_kbase }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mesa-mali-alhkxsj
+          path: ${{ runner.temp }}/mali-kbase-assets
+
+      - name: 下载并校验高通 Adreno 与媒体解码资产
+        id: qualcomm_assets
+        if: ${{ inputs.distribute_qualcomm }}
         env:
           GH_TOKEN: ${{ github.token }}
           MESA_TAG: ${{ needs.resolve.outputs.mesa_tag }}
@@ -362,8 +966,44 @@ jobs:
         run: |
           set -euo pipefail
 
+          map_adreno_asset_name() {
+            local upstream="$1" rest ver
+            [[ "$upstream" == mesa-for-android-container_* ]] || return 1
+            rest="${upstream#mesa-for-android-container_}"
+            case "$rest" in
+              *_archlinux_arm64.tar)
+                ver="${rest%_archlinux_arm64.tar}"
+                printf 'Adreno-lfdevs_%s_archlinux_arm64.tar' "$ver" ;;
+              *_debian_bookworm_arm64.tar.gz)
+                ver="${rest%_debian_bookworm_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_debian12_arm64.tar.gz' "$ver" ;;
+              *_debian_trixie_arm64.tar.gz)
+                ver="${rest%_debian_trixie_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_debian13_arm64.tar.gz' "$ver" ;;
+              *_ubuntu_noble_arm64.tar.gz)
+                ver="${rest%_ubuntu_noble_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_ubuntu24.04_arm64.tar.gz' "$ver" ;;
+              *_ubuntu_questing_arm64.tar.gz)
+                ver="${rest%_ubuntu_questing_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_ubuntu25.10_arm64.tar.gz' "$ver" ;;
+              *_ubuntu_resolute_arm64.tar.gz)
+                ver="${rest%_ubuntu_resolute_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_ubuntu26.04_arm64.tar.gz' "$ver" ;;
+              *_fedora_43_arm64.tar.gz)
+                ver="${rest%_fedora_43_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_fedora43_arm64.tar.gz' "$ver" ;;
+              *_fedora_44_arm64.tar.gz)
+                ver="${rest%_fedora_44_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_fedora44_arm64.tar.gz' "$ver" ;;
+              *_fedora_45_arm64.tar.gz)
+                ver="${rest%_fedora_45_arm64.tar.gz}"
+                printf 'Adreno-lfdevs_%s_fedora45_arm64.tar.gz' "$ver" ;;
+              *) return 1 ;;
+            esac
+          }
+
           meta_dir="$RUNNER_TEMP/mesa-resolve-metadata"
-          asset_dir="$RUNNER_TEMP/mesa-distribution-assets"
+          asset_dir="$RUNNER_TEMP/mesa-qualcomm-assets"
           mesa_metadata="$meta_dir/mesa-upstream-release.json"
           media_metadata="$meta_dir/media-upstream-release.json"
           bookworm_dir="$RUNNER_TEMP/mesa-bookworm-out"
@@ -371,34 +1011,44 @@ jobs:
             mkdir -p "$bookworm_dir"
             if ! gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
                 --dir "$bookworm_dir" --pattern "$MANIFEST_NAME"; then
-              echo "无法获取上一版分发清单。首次发布时请取消勾选‘跳过 Debian 12 ARM64 构建’。" >&2
+              echo "无法获取上一版分发清单。首次发布时请取消勾选‘跳过 Debian 12 ARM64 编译’。" >&2
               exit 1
             fi
-            # 主清单只记录上次默认安装的包。保留资产原名，以便安装器识别实际版本。
+            # 同时兼容新命名 Adreno-lfdevs_<ver>_debian12_arm64.tar.gz 与旧命名 mesa-for-android-container_<ver>_debian_bookworm_arm64.tar.gz
             if ! previous_bookworm="$(awk -F '\t' '
               $0 == "sha256\tsize\tasset" { assets = 1; next }
-              assets && NF == 3 && $3 ~ /^mesa-for-android-container_[[:alnum:]_.+~-]+_debian_bookworm_arm64\.tar\.gz$/ {
+              assets && NF == 3 && (
+                $3 ~ /^Adreno-lfdevs_[[:alnum:]_.+~-]+_debian12_arm64\.tar\.gz$/ ||
+                $3 ~ /^mesa-for-android-container_[[:alnum:]_.+~-]+_debian_bookworm_arm64\.tar\.gz$/
+              ) {
                 print
                 count++
               }
               END { exit count == 1 ? 0 : 1 }
             ' "$bookworm_dir/$MANIFEST_NAME")"; then
-              echo "上一版分发清单缺少唯一的 Debian 12 包。请取消勾选‘跳过 Debian 12 ARM64 构建’。" >&2
+              echo "上一版分发清单缺少唯一的 Debian 12 包。请取消勾选‘跳过 Debian 12 ARM64 编译’。" >&2
               exit 1
             fi
-            IFS=$'\t' read -r previous_sha previous_size BOOKWORM_ASSET <<< "$previous_bookworm"
+            IFS=$'\t' read -r previous_sha previous_size previous_asset <<< "$previous_bookworm"
             [[ "$previous_sha" =~ ^[0-9a-f]{64}$ && "$previous_size" =~ ^[1-9][0-9]*$ ]] || {
               echo "上一版 Debian 12 包的 SHA-256 或大小无效。" >&2
               exit 1
             }
             gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
-              --dir "$bookworm_dir" --pattern "$BOOKWORM_ASSET"
-            if [[ "$(stat -c '%s' "$bookworm_dir/$BOOKWORM_ASSET")" != "$previous_size" ]] ||
-                ! (cd "$bookworm_dir" && printf '%s  %s\n' "$previous_sha" "$BOOKWORM_ASSET" | sha256sum -c --status); then
-              echo "复用的 Debian 12 包校验失败：$BOOKWORM_ASSET" >&2
+              --dir "$bookworm_dir" --pattern "$previous_asset"
+            if [[ "$(stat -c '%s' "$bookworm_dir/$previous_asset")" != "$previous_size" ]] ||
+                ! (cd "$bookworm_dir" && printf '%s  %s\n' "$previous_sha" "$previous_asset" | sha256sum -c --status); then
+              echo "复用的 Debian 12 包校验失败：$previous_asset" >&2
               exit 1
             fi
-            echo "已从上一版滚动发布复用 Debian 12 包：$BOOKWORM_ASSET"
+            if [[ "$previous_asset" == mesa-for-android-container_* ]]; then
+              BOOKWORM_ASSET="$(map_adreno_asset_name "$previous_asset")"
+              mv -- "$bookworm_dir/$previous_asset" "$bookworm_dir/$BOOKWORM_ASSET"
+              echo "已从上一版滚动发布复用旧名 Debian 12 包并重命名：$previous_asset -> $BOOKWORM_ASSET"
+            else
+              BOOKWORM_ASSET="$previous_asset"
+              echo "已从上一版滚动发布复用 Debian 12 包：$BOOKWORM_ASSET"
+            fi
           fi
           bookworm_file="$bookworm_dir/$BOOKWORM_ASSET"
           [[ -f "$bookworm_file" ]] || {
@@ -425,6 +1075,7 @@ jobs:
           version_index=0
           while IFS= read -r version_tag; do
             version_dir="$RUNNER_TEMP/mesa-version-$version_index"
+            rm -rf "$version_dir"
             mkdir -p "$version_dir"
             jq -c ".[${version_index}]" "$meta_dir/mesa-upstream-releases.json" > "$RUNNER_TEMP/mesa-version-$version_index.json"
             gh release download "$version_tag" \
@@ -491,35 +1142,57 @@ jobs:
             }
           }
 
+          declare -A latest_adreno_assets=()
           version_index=0
           while IFS= read -r version_tag; do
             version_dir="$RUNNER_TEMP/mesa-version-$version_index"
+            mapped_dir="$RUNNER_TEMP/mesa-version-mapped-$version_index"
+            rm -rf "$mapped_dir"
+            mkdir -p "$mapped_dir"
             mapfile -t version_assets < <(find "$version_dir" -maxdepth 1 -type f -name 'mesa-for-android-container_*' -print | sort)
             ((${#version_assets[@]} > 0 && ${#version_assets[@]} <= ${#patterns[@]})) || {
               echo "版本 $version_tag 的资产数量无效。" >&2; exit 1;
             }
             for asset in "${version_assets[@]}"; do
+              # 必须先使用上游原始文件名核对 GitHub API digest 与 size，再按新命名写入分发目录
               verify_upstream_asset "$RUNNER_TEMP/mesa-version-$version_index.json" "$asset"
-              [[ ! -e "$asset_dir/${asset##*/}" ]] || { echo "Mesa 附件名称重复：${asset##*/}" >&2; exit 1; }
-              cp -- "$asset" "$asset_dir/${asset##*/}"
+              mapped_name="$(map_adreno_asset_name "${asset##*/}")" || {
+                echo "无法映射上游资产名称：${asset##*/}" >&2
+                exit 1
+              }
+              [[ ! -e "$asset_dir/$mapped_name" ]] || { echo "Mesa 附件名称重复：$mapped_name" >&2; exit 1; }
+              cp -- "$asset" "$mapped_dir/$mapped_name"
+              cp -- "$asset" "$asset_dir/$mapped_name"
+              if (( version_index == 0 )); then
+                latest_adreno_assets["$mapped_name"]=1
+              fi
             done
 
-            # 默认 Debian 12 包已就绪，历史版本继续从现有滚动发布补齐。
+            # 默认 Debian 12 包已就绪，历史版本继续从现有滚动发布补齐（兼容新旧命名）。
             if (( version_index == 0 )); then
-              cp -- "$bookworm_file" "$version_dir/$BOOKWORM_ASSET"
+              cp -- "$bookworm_file" "$mapped_dir/$BOOKWORM_ASSET"
               cp -- "$bookworm_file" "$asset_dir/$BOOKWORM_ASSET"
+              latest_adreno_assets["$BOOKWORM_ASSET"]=1
             else
               hist_trixie="$(jq -r '
                 [.assets[]?.name | select(startswith("mesa-for-android-container_") and endswith("_debian_trixie_arm64.tar.gz"))][0] // ""
               ' "$RUNNER_TEMP/mesa-version-$version_index.json")"
               if [[ -n "$hist_trixie" ]]; then
-                hist_bookworm="${hist_trixie%_debian_trixie_arm64.tar.gz}_debian_bookworm_arm64.tar.gz"
-                if [[ "$hist_bookworm" != "$BOOKWORM_ASSET" ]] && gh release download "$DISTRIBUTION_TAG" \
-                    --repo "$GITHUB_REPOSITORY" \
-                    --dir "$version_dir" \
-                    --pattern "$hist_bookworm" 2>/dev/null && [[ -f "$version_dir/$hist_bookworm" ]]; then
-                  cp -- "$version_dir/$hist_bookworm" "$asset_dir/$hist_bookworm"
-                  echo "已从现有滚动发布复用历史 Debian 12 资产：$hist_bookworm"
+                hist_ver="${hist_trixie#mesa-for-android-container_}"
+                hist_ver="${hist_ver%_debian_trixie_arm64.tar.gz}"
+                hist_new="Adreno-lfdevs_${hist_ver}_debian12_arm64.tar.gz"
+                hist_old="mesa-for-android-container_${hist_ver}_debian_bookworm_arm64.tar.gz"
+                if [[ "$hist_new" != "$BOOKWORM_ASSET" ]]; then
+                  if gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
+                      --dir "$mapped_dir" --pattern "$hist_new" 2>/dev/null && [[ -f "$mapped_dir/$hist_new" ]]; then
+                    cp -- "$mapped_dir/$hist_new" "$asset_dir/$hist_new"
+                    echo "已从现有滚动发布复用历史 Debian 12 资产：$hist_new"
+                  elif gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
+                      --dir "$mapped_dir" --pattern "$hist_old" 2>/dev/null && [[ -f "$mapped_dir/$hist_old" ]]; then
+                    mv -- "$mapped_dir/$hist_old" "$mapped_dir/$hist_new"
+                    cp -- "$mapped_dir/$hist_new" "$asset_dir/$hist_new"
+                    echo "已从现有滚动发布复用历史旧名 Debian 12 资产并重命名：$hist_old -> $hist_new"
+                  fi
                 fi
               fi
             fi
@@ -562,12 +1235,12 @@ jobs:
             printf 'sha256\tsize\tasset\n'
             version_index=0
             while IFS= read -r version_tag; do
-              version_dir="$RUNNER_TEMP/mesa-version-$version_index"
+              mapped_dir="$RUNNER_TEMP/mesa-version-mapped-$version_index"
               while IFS= read -r -d '' asset; do
                 printf '%s\t%s\t%s\n' \
                   "$(sha256sum "$asset" | awk '{print $1}')" \
                   "$(stat -c '%s' "$asset")" "${asset##*/}"
-              done < <(find "$version_dir" -maxdepth 1 -type f -name 'mesa-for-android-container_*' -print0 | sort -z)
+              done < <(find "$mapped_dir" -maxdepth 1 -type f -name 'Adreno-lfdevs_*' -print0 | sort -z)
               version_index=$((version_index + 1))
             done < "$meta_dir/mesa-tags.txt"
           } > "$versions_manifest"
@@ -585,9 +1258,7 @@ jobs:
             printf 'sha256\tsize\tasset\n'
             while IFS= read -r -d '' asset; do
               name="${asset##*/}"
-              if [[ "$name" == mesa-for-android-container_* ]] && \
-                 [[ "$name" != "$BOOKWORM_ASSET" ]] && \
-                 ! jq -e --arg name "$name" 'any(.assets[]?; .name == $name)' "$mesa_metadata" >/dev/null; then
+              if [[ "$name" == Adreno-lfdevs_* && -z "${latest_adreno_assets[$name]:-}" ]]; then
                 continue
               fi
               printf '%s\t%s\t%s\n' \
@@ -598,7 +1269,349 @@ jobs:
 
           echo "asset_dir=$asset_dir" >> "$GITHUB_OUTPUT"
           echo "bookworm_asset=$BOOKWORM_ASSET" >> "$GITHUB_OUTPUT"
-          echo "已准备 $(find "$asset_dir" -maxdepth 1 -type f | wc -l) 个分发附件。"
+          echo "已准备 $(find "$asset_dir" -maxdepth 1 -type f | wc -l) 个高通 Adreno 及媒体解码分发附件。"
+
+      - name: 校验天玑 Mali 双驱动并生成清单
+        id: mali_assets
+        if: ${{ inputs.distribute_mali_kbase }}
+        env:
+          LFDEVS_ASSET: ${{ needs.build-mali-lfdevs.outputs.lfdevs_asset }}
+          LFDEVS_VERSION: ${{ needs.build-mali-lfdevs.outputs.lfdevs_version }}
+          LFDEVS_COMMIT: ${{ needs.build-mali-lfdevs.outputs.lfdevs_commit }}
+          LFDEVS_DEPENDS: ${{ needs.build-mali-lfdevs.outputs.lfdevs_depends }}
+          ALHKXSJ_VK_ASSET: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_vk_asset }}
+          ALHKXSJ_GL_ASSET: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_gl_asset }}
+          ALHKXSJ_VERSION: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_version }}
+          ALHKXSJ_REF: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset_dir="$RUNNER_TEMP/mali-kbase-assets"
+          mkdir -p "$asset_dir"
+          vk_deb="$ALHKXSJ_VK_ASSET"
+          gl_deb="$ALHKXSJ_GL_ASSET"
+          [[ -s "$asset_dir/$LFDEVS_ASSET" ]] || { echo "缺少 lfdevs 产物：$LFDEVS_ASSET" >&2; exit 1; }
+          [[ -s "$asset_dir/$vk_deb" ]] || { echo "缺少 Alhkxsj Vulkan 产物：$vk_deb" >&2; exit 1; }
+          [[ -s "$asset_dir/$gl_deb" ]] || { echo "缺少 Alhkxsj GL 产物：$gl_deb" >&2; exit 1; }
+
+          # 发布前深度校验：lfdevs 隔离包 + Alhkxsj 双包元数据/负载隔离/依赖一致性
+          eval_report="$RUNNER_TEMP/mali-kbase-verify.env"
+          python3 - "$asset_dir/$LFDEVS_ASSET" "$asset_dir/$vk_deb" "$asset_dir/$gl_deb" "$eval_report" <<'PY'
+          import os
+          import re
+          import shlex
+          import subprocess
+          import sys
+          import tarfile
+
+          lfdevs_path, vk_deb_path, gl_deb_path, out_env_path = sys.argv[1:5]
+
+          PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+          VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}$")
+          DEP_ATOM_RE = re.compile(
+              r"^([a-z0-9][a-z0-9+.-]+)(?::[a-z0-9-]+)?\s*"
+              r"(?:\(\s*(<<|<=|=|>=|>>)\s*([0-9A-Za-z][0-9A-Za-z.+:~_-]*)\s*\))?$"
+          )
+          VK_ICD_RE = re.compile(r"/vulkan/icd\.d/[^/]+\.json$")
+          VK_LIB_RE = re.compile(r"^libvulkan[^/]*\.so(\.[0-9]+)*$")
+          SO_RE = re.compile(r"^.+\.so(\.[0-9]+)*$")
+
+          def fail(msg: str) -> None:
+              print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def run_cmd(cmd: list[str], extra_env: dict[str, str] | None = None) -> str:
+              env = os.environ.copy()
+              if extra_env:
+                  env.update(extra_env)
+              res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+              if res.returncode != 0:
+                  fail(f"command failed ({' '.join(cmd)}): {res.stderr.strip()}")
+              return res.stdout
+
+          def check_safe_path(raw_path: str, source: str) -> str:
+              if not raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+                  fail(f"{source}: unsafe control character or empty path: {raw_path!r}")
+              rel = raw_path
+              while rel.startswith("./"):
+                  rel = rel[2:]
+              rel = rel.lstrip("/")
+              if ".." in rel.split("/"):
+                  fail(f"{source}: path traversal detected: {raw_path!r}")
+              return rel
+
+          def inspect_deb_contents(deb_path: str) -> list[str]:
+              out = run_cmd(["dpkg-deb", "--contents", deb_path], {"LC_ALL": "C"})
+              files: list[str] = []
+              for line in out.splitlines():
+                  if not line.strip():
+                      continue
+                  parts = line.split(None, 5)
+                  if len(parts) < 6:
+                      fail(f"{deb_path}: malformed dpkg-deb --contents line: {line!r}")
+                  mode, rest = parts[0], parts[5]
+                  if mode.startswith("l") and " -> " in rest:
+                      member_path, link_target = rest.split(" -> ", 1)
+                      if any(ord(ch) < 32 or ord(ch) == 127 for ch in link_target):
+                          fail(f"{deb_path}: unsafe control character in symlink target: {link_target!r}")
+                  elif mode.startswith("h") and " link to " in rest:
+                      member_path = rest.split(" link to ", 1)[0]
+                  else:
+                      member_path = rest
+                  rel = check_safe_path(member_path, deb_path)
+                  if mode and mode[0] in ("-", "l", "h") and rel:
+                      files.append(rel)
+              if not files:
+                  fail(f"{deb_path}: archive contains no regular files or symlinks")
+              return files
+
+          def classify_payload(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
+              vk_icds, vk_libs, gl_files = [], [], []
+              for rel in paths:
+                  base = os.path.basename(rel)
+                  rooted = "/" + rel
+                  if VK_ICD_RE.search(rooted):
+                      vk_icds.append(rooted)
+                  if VK_LIB_RE.match(base):
+                      vk_libs.append(rooted)
+                  if ("/dri/" in rooted or base.startswith(("libEGL_mesa", "libGLX_mesa", "libgbm"))) and SO_RE.match(base):
+                      gl_files.append(rooted)
+              return vk_icds, vk_libs, gl_files
+
+          def read_deb_meta(deb_path: str) -> dict[str, str]:
+              if not os.path.isfile(deb_path) or os.path.getsize(deb_path) <= 0:
+                  fail(f"{deb_path}: file missing or empty")
+              meta: dict[str, str] = {}
+              for field in ("Package", "Version", "Architecture", "Depends"):
+                  meta[field] = run_cmd(["dpkg-deb", "-f", deb_path, field]).strip()
+              if not PKG_RE.match(meta["Package"]):
+                  fail(f"{deb_path}: invalid Package field: {meta['Package']!r}")
+              if not VER_RE.match(meta["Version"]):
+                  fail(f"{deb_path}: invalid Version field: {meta['Version']!r}")
+              if meta["Architecture"] != "arm64":
+                  fail(f"{deb_path}: Architecture must be arm64, got {meta['Architecture']!r}")
+              meta["Depends"] = " ".join(meta["Depends"].split())
+              return meta
+
+          def strip_brackets(text: str, open_ch: str, close_ch: str, ctx: str) -> str:
+              out = []
+              depth = 0
+              paren_depth = 0
+              for ch in text:
+                  if ch == "(" and depth == 0:
+                      paren_depth += 1
+                      out.append(ch)
+                  elif ch == ")" and depth == 0:
+                      if paren_depth == 0:
+                          fail(f"{ctx}: unmatched ')' in dependency clause: {text!r}")
+                      paren_depth -= 1
+                      out.append(ch)
+                  elif paren_depth == 0 and ch == open_ch:
+                      depth += 1
+                  elif paren_depth == 0 and ch == close_ch:
+                      if depth == 0:
+                          fail(f"{ctx}: unmatched {close_ch!r} in dependency clause: {text!r}")
+                      depth -= 1
+                  elif depth == 0:
+                      out.append(ch)
+              if depth != 0:
+                  fail(f"{ctx}: unclosed {open_ch!r} in dependency clause: {text!r}")
+              return "".join(out)
+
+          def parse_and_validate_depends(pkg: str, deps_text: str) -> list[tuple[str, str | None, str | None]]:
+              parsed: list[tuple[str, str | None, str | None]] = []
+              if not deps_text:
+                  return parsed
+              for raw_clause in deps_text.split(","):
+                  clause = raw_clause.strip()
+                  if not clause:
+                      fail(f"{pkg}: empty dependency clause in Depends: {deps_text!r}")
+                  for raw_alt in clause.split("|"):
+                      alt = raw_alt.strip()
+                      if not alt:
+                          fail(f"{pkg}: empty alternative in dependency clause: {clause!r}")
+                      if alt.count("(") != alt.count(")"):
+                          fail(f"{pkg}: unclosed parentheses in dependency clause: {alt!r}")
+                      cleaned = strip_brackets(alt, "[", "]", pkg)
+                      cleaned = strip_brackets(cleaned, "<", ">", pkg).strip()
+                      m = DEP_ATOM_RE.match(cleaned)
+                      if not m:
+                          fail(f"{pkg}: malformed dependency clause or invalid operator: {alt!r}")
+                      dep_name, dep_op, dep_ver = m.group(1), m.group(2), m.group(3)
+                      if dep_name == pkg:
+                          fail(f"{pkg}: package depends on itself: {alt!r}")
+                      parsed.append((dep_name, dep_op, dep_ver))
+              return parsed
+
+          # 1. 校验 lfdevs 产物（支持 tar.gz 与 deb）
+          if not os.path.isfile(lfdevs_path) or os.path.getsize(lfdevs_path) <= 0:
+              fail(f"{lfdevs_path}: lfdevs artifact missing or empty")
+          if lfdevs_path.endswith(".deb"):
+              lf_meta = read_deb_meta(lfdevs_path)
+              parse_and_validate_depends(lf_meta["Package"], lf_meta["Depends"])
+              lf_files = inspect_deb_contents(lfdevs_path)
+          else:
+              lf_files = []
+              try:
+                  with tarfile.open(lfdevs_path, "r:*") as tf:
+                      for member in tf.getmembers():
+                          rel = check_safe_path(member.name, lfdevs_path)
+                          if member.issym() and any(ord(ch) < 32 or ord(ch) == 127 for ch in member.linkname):
+                              fail(f"{lfdevs_path}: unsafe control character in symlink target: {member.linkname!r}")
+                          if (member.isfile() or member.issym() or member.islnk()) and rel:
+                              lf_files.append(rel)
+              except tarfile.TarError as exc:
+                  fail(f"{lfdevs_path}: invalid tar archive: {exc}")
+              if not lf_files:
+                  fail(f"{lfdevs_path}: lfdevs archive contains no payload files")
+          lf_icds, lf_vk_libs, _ = classify_payload(lf_files)
+          if not lf_icds or not lf_vk_libs:
+              fail(f"{lfdevs_path}: lfdevs payload missing Vulkan ICD JSON or libvulkan*.so* (icds={lf_icds}, libs={lf_vk_libs})")
+
+          # 2. 独立校验 Alhkxsj Vulkan / GL 双包元数据与负载
+          vk_meta = read_deb_meta(vk_deb_path)
+          gl_meta = read_deb_meta(gl_deb_path)
+
+          if vk_meta["Package"] == gl_meta["Package"]:
+              fail(f"Alhkxsj dual packages must have distinct Package names, both are {vk_meta['Package']!r}")
+          if vk_meta["Version"] != gl_meta["Version"]:
+              fail(f"Alhkxsj dual package version mismatch: {vk_meta['Package']}={vk_meta['Version']} vs {gl_meta['Package']}={gl_meta['Version']}")
+
+          vk_files = inspect_deb_contents(vk_deb_path)
+          gl_files = inspect_deb_contents(gl_deb_path)
+
+          vk_icds, vk_libs, vk_gl_leaks = classify_payload(vk_files)
+          if not vk_icds or not vk_libs:
+              fail(f"{vk_deb_path}: Vulkan package requires both /vulkan/icd.d/*.json and libvulkan*.so* (icds={vk_icds}, libs={vk_libs})")
+          if vk_gl_leaks:
+              fail(f"{vk_deb_path}: Vulkan package mixes GL/Zink DRI/EGL/GBM payload: {vk_gl_leaks[:5]}")
+
+          gl_icds, gl_vk_libs, gl_payload = classify_payload(gl_files)
+          if not gl_payload:
+              fail(f"{gl_deb_path}: GL package missing DRI/EGL/GBM payload")
+          if gl_icds or gl_vk_libs:
+              fail(f"{gl_deb_path}: GL package must not contain Vulkan ICD or libvulkan payload: {(gl_icds + gl_vk_libs)[:5]}")
+
+          # 3. 校验 Depends 语法与双包间版本约束
+          vk_deps_parsed = parse_and_validate_depends(vk_meta["Package"], vk_meta["Depends"])
+          gl_deps_parsed = parse_and_validate_depends(gl_meta["Package"], gl_meta["Depends"])
+
+          inter_checks: list[str] = []
+          for src_meta, dst_meta, parsed in (
+              (vk_meta, gl_meta, vk_deps_parsed),
+              (gl_meta, vk_meta, gl_deps_parsed),
+          ):
+              for dep_name, dep_op, dep_ver in parsed:
+                  if dep_name == dst_meta["Package"] and dep_op and dep_ver:
+                      cmp_res = subprocess.run(
+                          ["dpkg", "--compare-versions", dst_meta["Version"], dep_op, dep_ver],
+                          capture_output=True,
+                          text=True,
+                      )
+                      if cmp_res.returncode != 0:
+                          fail(
+                              f"Unsatisfied inter-package Depends: {src_meta['Package']} requires "
+                              f"{dep_name} ({dep_op} {dep_ver}), but paired version is {dst_meta['Version']}"
+                          )
+                      inter_checks.append(f"{src_meta['Package']} -> {dep_name} ({dep_op} {dep_ver}) satisfied by {dst_meta['Version']}")
+
+          print("=== Mali Kbase Pre-Publish Verification Summary ===")
+          print(f"  lfdevs  : {os.path.basename(lfdevs_path)} | icds={len(lf_icds)} vk_libs={len(lf_vk_libs)} files={len(lf_files)}")
+          print(f"  vk_deb  : pkg={vk_meta['Package']} ver={vk_meta['Version']} arch={vk_meta['Architecture']} icds={len(vk_icds)} vk_libs={len(vk_libs)}")
+          print(f"  gl_deb  : pkg={gl_meta['Package']} ver={gl_meta['Version']} arch={gl_meta['Architecture']} gl_libs={len(gl_payload)}")
+          print(f"  vk_deps : {vk_meta['Depends'] or '(none)'}")
+          print(f"  gl_deps : {gl_meta['Depends'] or '(none)'}")
+          if inter_checks:
+              for chk in inter_checks:
+                  print(f"  inter   : {chk}")
+          else:
+              print("  inter   : no versioned cross-package Depends declared")
+
+          with open(out_env_path, "w", encoding="utf-8") as fh:
+              fh.write(f"vk_pkg={shlex.quote(vk_meta['Package'])}\n")
+              fh.write(f"gl_pkg={shlex.quote(gl_meta['Package'])}\n")
+              fh.write(f"vk_ver={shlex.quote(vk_meta['Version'])}\n")
+              fh.write(f"gl_ver={shlex.quote(gl_meta['Version'])}\n")
+              fh.write(f"vk_deps={shlex.quote(vk_meta['Depends'])}\n")
+              fh.write(f"gl_deps={shlex.quote(gl_meta['Depends'])}\n")
+          PY
+
+          # shellcheck source=/dev/null
+          source "$eval_report"
+          [[ "$vk_ver" == "$ALHKXSJ_VERSION" ]] || {
+            echo "Alhkxsj 版本校验不一致：metadata=$vk_ver vs build=$ALHKXSJ_VERSION" >&2
+            exit 1
+          }
+
+          # Exercise the same isolated installer used by Debian 13 before publishing.
+          (
+            root="$(mktemp -d "$RUNNER_TEMP/mali-install.XXXXXXXX")"
+            trap 'rm -rf -- "$root"' EXIT
+            export DROIDSPACES_SYSTEM_ROOT="$root"
+            export DROIDSPACES_GPU_PREFIX_ROOT="$root/opt/droidspaces/gpu"
+            export DROIDSPACES_GPU_MANIFEST_DIR="$root/usr/share/droidspaces/gpu"
+            export DROIDSPACES_GPU_POLICY_FILE="$root/etc/droidspaces/gpu.conf"
+            export DROIDSPACES_GPU_SELECTED_FILE="$root/var/lib/droidspaces-gpu/selected.conf"
+            export DROIDSPACES_GPU_RUNTIME_DIR="$root/run/droidspaces-gpu"
+            mkdir -p "$root/etc"
+            printf 'ID=debian\nVERSION_ID=13\n' > "$root/etc/os-release"
+            bash scripts/tui/install-mesa.sh --install-mali mali-lfdevs \
+              --archive "$asset_dir/$LFDEVS_ASSET" --driver-version "$LFDEVS_VERSION" \
+              --source-repo https://github.com/lfdevs/mesa-for-android-container --source-ref "$LFDEVS_COMMIT"
+            bash scripts/tui/install-mesa.sh --install-mali mali-alhkxsj \
+              --debs "$asset_dir/$vk_deb" "$asset_dir/$gl_deb" --driver-version "$vk_ver" \
+              --source-repo https://github.com/Alhkxsj/mesa --source-ref "$ALHKXSJ_REF"
+            python3 - "$DROIDSPACES_GPU_MANIFEST_DIR" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for provider in ("mali-lfdevs", "mali-alhkxsj"):
+              manifest = Path(sys.argv[1]) / (provider + ".manifest")
+              fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines())
+              prefix = Path(fields["PREFIX"]).resolve(strict=True)
+              required = {"zink"} if provider == "mali-lfdevs" else {"zink", "panfrost"}
+              if not required.issubset(fields["RENDERERS"].split(",")) or not fields["EGL_VENDOR_DIR"]:
+                  raise SystemExit(f"{provider}: incomplete renderer or EGL configuration")
+              for directory in fields["EGL_VENDOR_DIR"].split(":"):
+                  records = list(Path(directory).glob("*.json"))
+                  if not records:
+                      raise SystemExit(f"{provider}: missing EGL vendor JSON")
+                  for record in records:
+                      library = Path(json.loads(record.read_text())["ICD"]["library_path"]).resolve(strict=True)
+                      if prefix not in library.parents or not library.is_file():
+                          raise SystemExit(f"{provider}: invalid EGL library {library}")
+              print(f"{provider}: isolated installation verified")
+          PY
+          )
+
+          # 统一写入 mesa-for-android-container 清单；不生成 SHA256SUMS 以免覆盖媒体解码驱动的 SHA256SUMS
+          manifest="$asset_dir/mali-kbase-distribution-manifest"
+          {
+            printf 'format=1\nrelease_tag=%s\n' "$DISTRIBUTION_TAG"
+            printf 'generated_at=%s\n\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            printf 'sha256\tsize\tasset\tprovider\tversion\tsource_repo\tsource_ref\tdistro\tarch\tdepends\n'
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$(sha256sum "$asset_dir/$LFDEVS_ASSET" | awk '{print $1}')" \
+              "$(stat -c '%s' "$asset_dir/$LFDEVS_ASSET")" \
+              "$LFDEVS_ASSET" "mali-lfdevs" "$LFDEVS_VERSION" \
+              "https://github.com/lfdevs/mesa-for-android-container" "$LFDEVS_COMMIT" \
+              "debian13" "arm64" "$LFDEVS_DEPENDS"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$(sha256sum "$asset_dir/$vk_deb" | awk '{print $1}')" \
+              "$(stat -c '%s' "$asset_dir/$vk_deb")" \
+              "$vk_deb" "mali-alhkxsj" "$vk_ver" \
+              "https://github.com/Alhkxsj/mesa" "$ALHKXSJ_REF" \
+              "debian13" "arm64" "$vk_deps"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$(sha256sum "$asset_dir/$gl_deb" | awk '{print $1}')" \
+              "$(stat -c '%s' "$asset_dir/$gl_deb")" \
+              "$gl_deb" "mali-alhkxsj" "$gl_ver" \
+              "https://github.com/Alhkxsj/mesa" "$ALHKXSJ_REF" \
+              "debian13" "arm64" "$gl_deps"
+          } > "$manifest"
+
+          echo "asset_dir=$asset_dir" >> "$GITHUB_OUTPUT"
+          echo "alhkxsj_ver=$vk_ver" >> "$GITHUB_OUTPUT"
+          echo "已准备 $(find "$asset_dir" -maxdepth 1 -type f | wc -l) 个天玑 Mali 分发附件与清单。"
 
       - name: 确保滚动标签存在
         shell: bash
@@ -617,50 +1630,181 @@ jobs:
             exit 1
           fi
 
-      - name: 更新 GitHub 滚动发布
+      - name: 更新 GitHub 统一滚动发布
         env:
           GH_TOKEN: ${{ github.token }}
+          DISTRIBUTE_QUALCOMM: ${{ inputs.distribute_qualcomm }}
+          DISTRIBUTE_MALI_KBASE: ${{ inputs.distribute_mali_kbase }}
+          QUALCOMM_DIR: ${{ steps.qualcomm_assets.outputs.asset_dir }}
+          MALI_DIR: ${{ steps.mali_assets.outputs.asset_dir }}
           MESA_TAG: ${{ needs.resolve.outputs.mesa_tag }}
           MEDIA_TAG: ${{ needs.resolve.outputs.media_tag }}
-          BOOKWORM_ASSET: ${{ steps.assets.outputs.bookworm_asset }}
-          ASSET_DIR: ${{ steps.assets.outputs.asset_dir }}
+          BOOKWORM_ASSET: ${{ steps.qualcomm_assets.outputs.bookworm_asset }}
+          LFDEVS_ASSET: ${{ needs.build-mali-lfdevs.outputs.lfdevs_asset }}
+          LFDEVS_VERSION: ${{ needs.build-mali-lfdevs.outputs.lfdevs_version }}
+          LFDEVS_COMMIT: ${{ needs.build-mali-lfdevs.outputs.lfdevs_commit }}
+          LFDEVS_BUILD_MODE: ${{ needs.build-mali-lfdevs.outputs.lfdevs_build_mode }}
+          ALHKXSJ_VK_ASSET: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_vk_asset }}
+          ALHKXSJ_GL_ASSET: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_gl_asset }}
+          ALHKXSJ_VER: ${{ steps.mali_assets.outputs.alhkxsj_ver }}
+          ALHKXSJ_REF: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_ref }}
+          ALHKXSJ_BUILD_MODE: ${{ needs.build-mali-alhkxsj.outputs.alhkxsj_build_mode }}
         shell: bash
         run: |
           set -euo pipefail
 
+          upload_dir="$RUNNER_TEMP/mesa-unified-upload"
+          existing_dir="$RUNNER_TEMP/mesa-existing-manifests"
+          rm -rf "$upload_dir" "$existing_dir"
+          mkdir -p "$upload_dir" "$existing_dir"
+
+          if [[ "$DISTRIBUTE_QUALCOMM" == true ]]; then
+            while IFS= read -r -d '' f; do
+              cp -- "$f" "$upload_dir/${f##*/}"
+            done < <(find "$QUALCOMM_DIR" -maxdepth 1 -type f -print0)
+          fi
+          if [[ "$DISTRIBUTE_MALI_KBASE" == true ]]; then
+            while IFS= read -r -d '' f; do
+              name="${f##*/}"
+              [[ ! -e "$upload_dir/$name" ]] || {
+                echo "错误：高通与天玑分发资产文件名冲突：$name" >&2
+                exit 1
+              }
+              cp -- "$f" "$upload_dir/$name"
+            done < <(find "$MALI_DIR" -maxdepth 1 -type f -print0)
+          fi
+
+          # 部分发布时尝试读取线上已有清单，确保 Release 正文完整反映当前版本
+          display_mesa_tag="${MESA_TAG:-}"
+          display_media_tag="${MEDIA_TAG:-}"
+          display_bookworm="${BOOKWORM_ASSET:-}"
+          if [[ "$DISTRIBUTE_QUALCOMM" != true ]]; then
+            if gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
+                --dir "$existing_dir" --pattern "$MANIFEST_NAME" 2>/dev/null && \
+                [[ -f "$existing_dir/$MANIFEST_NAME" ]]; then
+              display_mesa_tag="$(awk -F= '$1 == "source_tag" { print $2; exit }' "$existing_dir/$MANIFEST_NAME" || true)"
+              display_media_tag="$(awk -F= '$1 == "media_tag" { print $2; exit }' "$existing_dir/$MANIFEST_NAME" || true)"
+              display_bookworm="$(awk -F '\t' '$0 == "sha256\tsize\tasset" { a=1; next } a && NF==3 && ($3 ~ /_debian12_arm64\.tar\.gz$/ || $3 ~ /_debian_bookworm_arm64\.tar\.gz$/) { print $3; exit }' "$existing_dir/$MANIFEST_NAME" || true)"
+            fi
+          fi
+          display_mesa_tag="${display_mesa_tag:-沿用当前 Release 已有版本}"
+          display_media_tag="${display_media_tag:-沿用当前 Release 已有版本}"
+          display_bookworm="${display_bookworm:-沿用当前 Release 已有版本}"
+
+          display_lfdevs_ver="${LFDEVS_VERSION:-}"
+          display_lfdevs_asset="${LFDEVS_ASSET:-}"
+          display_lfdevs_src="${LFDEVS_COMMIT:+PR #153 \`${LFDEVS_COMMIT:0:12}\` (${LFDEVS_BUILD_MODE:-source-build})}"
+          display_alhkxsj_ver="${ALHKXSJ_VER:-}"
+          display_alhkxsj_assets=""
+          if [[ -n "${ALHKXSJ_VK_ASSET:-}" && -n "${ALHKXSJ_GL_ASSET:-}" ]]; then
+            display_alhkxsj_assets="\`$ALHKXSJ_VK_ASSET\` + \`$ALHKXSJ_GL_ASSET\`"
+          fi
+          display_alhkxsj_src="${ALHKXSJ_REF:+\`$ALHKXSJ_REF\` (${ALHKXSJ_BUILD_MODE:-upstream-release})}"
+
+          if [[ "$DISTRIBUTE_MALI_KBASE" != true ]]; then
+            if gh release download "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" \
+                --dir "$existing_dir" --pattern "mali-kbase-distribution-manifest" 2>/dev/null && \
+                [[ -f "$existing_dir/mali-kbase-distribution-manifest" ]]; then
+              existing_mali="$existing_dir/mali-kbase-distribution-manifest"
+              display_lfdevs_ver="$(awk -F '\t' 'NF>=9 && $4=="mali-lfdevs" { print $5; exit }' "$existing_mali" || true)"
+              display_lfdevs_asset="$(awk -F '\t' 'NF>=9 && $4=="mali-lfdevs" { print $3; exit }' "$existing_mali" || true)"
+              existing_lf_ref="$(awk -F '\t' 'NF>=9 && $4=="mali-lfdevs" { print $7; exit }' "$existing_mali" || true)"
+              [[ -n "$existing_lf_ref" ]] && display_lfdevs_src="\`${existing_lf_ref:0:12}\`（沿用已有）"
+              display_alhkxsj_ver="$(awk -F '\t' 'NF>=9 && $4=="mali-alhkxsj" { print $5; exit }' "$existing_mali" || true)"
+              existing_al_assets="$(awk -F '\t' 'NF>=9 && $4=="mali-alhkxsj" { printf "%s`%s`", (n++ ? " + " : ""), $3 }' "$existing_mali" || true)"
+              [[ -n "$existing_al_assets" ]] && display_alhkxsj_assets="$existing_al_assets"
+              existing_al_ref="$(awk -F '\t' 'NF>=9 && $4=="mali-alhkxsj" { print $7; exit }' "$existing_mali" || true)"
+              [[ -n "$existing_al_ref" ]] && display_alhkxsj_src="\`$existing_al_ref\`（沿用已有）"
+            fi
+          fi
+          display_lfdevs_ver="${display_lfdevs_ver:-沿用已有版本}"
+          display_lfdevs_asset_md="${display_lfdevs_asset:+\`$display_lfdevs_asset\`}"
+          display_lfdevs_asset_md="${display_lfdevs_asset_md:-沿用已有资产}"
+          display_lfdevs_src="${display_lfdevs_src:-沿用已有构建}"
+          display_alhkxsj_ver="${display_alhkxsj_ver:-沿用已有版本}"
+          display_alhkxsj_assets="${display_alhkxsj_assets:-沿用已有资产}"
+          display_alhkxsj_src="${display_alhkxsj_src:-沿用已有构建}"
+
+          mesa_source_md="$display_mesa_tag"
+          if [[ "$display_mesa_tag" == mesa-* ]]; then
+            mesa_source_md="[\`$display_mesa_tag\`]($UPSTREAM_RELEASES_URL/tag/$display_mesa_tag)"
+          fi
+          media_source_md="$display_media_tag"
+          if [[ "$display_media_tag" != "沿用当前 Release 已有版本" ]]; then
+            media_source_md="[\`$display_media_tag\`]($MEDIA_URL/releases/tag/$display_media_tag)"
+          fi
+
+          title_parts=()
+          if [[ "$display_mesa_tag" == mesa-* ]]; then
+            title_parts+=("Adreno ${display_mesa_tag}")
+          fi
+          if [[ "$display_lfdevs_ver" != "沿用已有版本" || "$display_alhkxsj_ver" != "沿用已有版本" ]]; then
+            title_parts+=("Mali ${display_lfdevs_ver}/${display_alhkxsj_ver}")
+          fi
+          release_title="GPU Mesa Drivers · Adreno (lfdevs) & Mali (lfdevs / Alhkxsj)"
+          if ((${#title_parts[@]} > 0)); then
+            summary="${title_parts[0]}"
+            for ((idx = 1; idx < ${#title_parts[@]}; idx++)); do
+              summary+=" | ${title_parts[$idx]}"
+            done
+            release_title="GPU Mesa Drivers · Adreno (lfdevs) & Mali (lfdevs / Alhkxsj) [${summary}]"
+          fi
+
           release_body="$RUNNER_TEMP/mesa-release-body.md"
           cat > "$release_body" <<EOF
-          Mesa 源仓库：[$UPSTREAM_URL]($UPSTREAM_URL)
+          本滚动 Release（标签 \`$DISTRIBUTION_TAG\`）统一托管 **高通 Adreno**、**天玑 Mali（双驱动隔离共存）** 与 **高通媒体解码（VA-API）** ARM64 驱动资产。
 
-          媒体解码源仓库：[$MEDIA_URL]($MEDIA_URL)
+          ## 1. 高通 Adreno 驱动（作者：lfdevs）
 
-          对应上游 Release：[$MESA_TAG]($UPSTREAM_RELEASES_URL/tag/$MESA_TAG)
+          | 项目 | 说明 |
+          | --- | --- |
+          | 命名规范 | \`Adreno-lfdevs_<版本>_<发行版>_arm64.<ext>\` |
+          | 上游源仓库 | [$UPSTREAM_URL]($UPSTREAM_URL) |
+          | 当前上游版本 | $mesa_source_md（按版本号去重，保留所选及此前最多 2 个不同版本） |
+          | Debian 12 默认包 | \`$display_bookworm\` |
+          | 支持发行版 | Debian 12 / 13、Ubuntu 24.04 / 25.10（历史版）/ 26.04、Fedora 43 / 44 / 45、Arch Linux ARM |
 
-          本 Release 对上游正式 Release 按版本号去重，每个版本号只保留最新一次构建，并保留所选版本及其之前最多两个不同版本号的 Mesa 资产。媒体解码驱动独立保留最新版本 $MEDIA_TAG，并可单独安装；许可证随附件提供。
-
-          Debian 12 (bookworm) ARM64 默认安装包为 \`$BOOKWORM_ASSET\`。
-
-          安装脚本：
-
+          安装命令：
           \`\`\`bash
           bash install-mesa.sh --1  # GitHub
           bash install-mesa.sh --2  # gh-proxy.com
-          bash install-mesa.sh --3  # CNB
+          bash install-mesa.sh --3  # CNB 国内镜像
           \`\`\`
 
-          固定滚动地址：[$GITHUB_REPOSITORY Releases](https://github.com/$GITHUB_REPOSITORY/releases/tag/$DISTRIBUTION_TAG)
+          ## 2. 天玑 Mali 驱动（双驱动隔离共存 · Debian 13 ARM64）
+
+          安装到隔离前缀 \`/opt/droidspaces/gpu/<provider>/<version>/\`，与高通 Adreno 及系统 Mesa 互不干扰：
+
+          | 驱动标识 | 作者 | 版本 | 来源 / 构建模式 | 资产文件名 | 安装命令 |
+          | --- | --- | --- | --- | --- | --- |
+          | \`mali-lfdevs\` | lfdevs | \`$display_lfdevs_ver\` | $display_lfdevs_src | $display_lfdevs_asset_md | \`sudo install-mesa --install-mali mali-lfdevs --1\` |
+          | \`mali-alhkxsj\` | Alhkxsj | \`$display_alhkxsj_ver\` | $display_alhkxsj_src | $display_alhkxsj_assets | \`sudo install-mesa --install-mali mali-alhkxsj --1\` |
+
+          ## 3. 高通媒体解码驱动（VA-API）
+
+          | 项目 | 说明 |
+          | --- | --- |
+          | 源仓库 | [$MEDIA_URL]($MEDIA_URL) |
+          | 当前版本 | $media_source_md |
+          | 资产与许可证 | \`msm_drm_drv_video.so\`、\`SHA256SUMS\`（仅媒体解码）、\`droidspaces-media-decode-LICENSE\` |
+          | 独立安装命令 | \`sudo bash install-mesa.sh --media-only --1\` |
+
+          ---
+
+          - 分发清单：\`mesa-distribution-manifest\`（Adreno + 媒体）、\`mesa-versions-manifest\`（Adreno 历史版本）、\`mali-kbase-distribution-manifest\`（天玑 Mali 双驱动校验和与元数据）
+          - 固定滚动地址：[$GITHUB_REPOSITORY Releases](https://github.com/$GITHUB_REPOSITORY/releases/tag/$DISTRIBUTION_TAG)
           EOF
 
           if ! gh release view "$DISTRIBUTION_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$DISTRIBUTION_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Mesa for Android Container ($MESA_TAG)" \
+              --title "$release_title" \
               --notes-file "$release_body" \
               --draft \
               --latest=false
           fi
 
-          mapfile -t uploads < <(find "$ASSET_DIR" -maxdepth 1 -type f -print | sort)
+          mapfile -t uploads < <(find "$upload_dir" -maxdepth 1 -type f -print | sort)
           [[ "${#uploads[@]}" -gt 0 ]]
           gh release upload "$DISTRIBUTION_TAG" "${uploads[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
@@ -676,18 +1820,39 @@ jobs:
               | if length == 1 then .[0]
                 else error("滚动标签对应的 Release 不唯一") end
             ' > "$release_json"
+
+          # 资产清理保护：仅清理本轮已更新分组的过期/旧名资产，绝不误删未更新分组的现有资产
           while IFS=$'\t' read -r asset_id asset_name; do
             [[ -n "$asset_id" && -n "$asset_name" ]] || continue
-            if ! grep -Fqx "$asset_name" "$expected_names"; then
+            if grep -Fqx "$asset_name" "$expected_names"; then
+              continue
+            fi
+            should_delete=false
+            case "$asset_name" in
+              Adreno-*|mesa-for-android-container_*|msm_drm_drv_video*.so|SHA256SUMS|SHA256SUMS.rel|droidspaces-media-decode-LICENSE|install-mesa.sh|mesa-distribution-manifest|mesa-versions-manifest)
+                [[ "$DISTRIBUTE_QUALCOMM" == true ]] && should_delete=true
+                ;;
+              Mali-*|mesa-mali-*|panvk-*|panfrost-*|mali-kbase-distribution-manifest)
+                [[ "$DISTRIBUTE_MALI_KBASE" == true ]] && should_delete=true
+                ;;
+              *)
+                if [[ "$DISTRIBUTE_QUALCOMM" == true && "$DISTRIBUTE_MALI_KBASE" == true ]]; then
+                  should_delete=true
+                fi
+                ;;
+            esac
+            if [[ "$should_delete" == true ]]; then
               echo "删除旧分发附件：$asset_name"
               gh api --method DELETE \
                 "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+            else
+              echo "保留未更新分组的现有附件：$asset_name"
             fi
           done < <(jq -r '.assets[] | [.id, .name] | @tsv' "$release_json")
 
           gh release edit "$DISTRIBUTION_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Mesa for Android Container ($MESA_TAG)" \
+            --title "$release_title" \
             --notes-file "$release_body" \
             --draft=false \
             --prerelease=false \

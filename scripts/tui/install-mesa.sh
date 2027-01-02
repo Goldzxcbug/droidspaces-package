@@ -11,6 +11,16 @@ fi
 # shellcheck source=lib/operation-common.sh
 source "$DS_OPERATION_LIB_DIR/operation-common.sh"
 # END DROIDSPACES SOURCE operation-common
+if [[ -n "${DROIDSPACES_GPU_LIB_DIR:-}" && -f "$DROIDSPACES_GPU_LIB_DIR/gpu-common.sh" ]]; then
+    # shellcheck source=lib/gpu-common.sh
+    source "$DROIDSPACES_GPU_LIB_DIR/gpu-common.sh"
+elif [[ -n "${DS_OPERATION_LIB_DIR:-}" && -f "$DS_OPERATION_LIB_DIR/gpu-common.sh" ]]; then
+    # shellcheck source=lib/gpu-common.sh
+    source "$DS_OPERATION_LIB_DIR/gpu-common.sh"
+elif [[ -f /usr/local/lib/droidspaces/tui/gpu-common.sh ]]; then
+    # shellcheck source=lib/gpu-common.sh
+    source /usr/local/lib/droidspaces/tui/gpu-common.sh
+fi
 
 # Mesa 源仓库：https://github.com/lfdevs/mesa-for-android-container
 # 媒体解码源仓库：https://github.com/Goldzxcbug/droidspaces-media-decode
@@ -37,7 +47,7 @@ readonly PACMAN_CONFIG="/etc/pacman.conf"
 readonly PACMAN_MANAGED_BEGIN="# BEGIN install-mesa package holds"
 readonly PACMAN_MANAGED_END="# END install-mesa package holds"
 readonly SYSTEMD257_STATE="/etc/droidspaces-systemd257"
-readonly COMPONENT_STATE_DIR="/var/lib/droidspaces-tui/components"
+readonly COMPONENT_STATE_DIR="${DROIDSPACES_COMPONENT_STATE_DIR:-/var/lib/droidspaces-tui/components}"
 readonly MAX_ARCHIVE_BYTES=$((512 * 1024 * 1024))
 readonly MAX_EXTRACTED_BYTES=$((2 * 1024 * 1024 * 1024))
 readonly MAX_MEDIA_DRIVER_BYTES=$((16 * 1024 * 1024))
@@ -80,6 +90,87 @@ MESA_PACKAGE_NAMES=()
 UNINSTALL=false
 INSTALL_SCOPE="all"
 CHOOSE_VERSION=false
+MALI_ACTION=""
+MALI_PROVIDER=""
+MALI_ARCHIVE=""
+MALI_DEBS=()
+MALI_ORDERED_DEBS=()
+MALI_SOURCE_SHA256=""
+MALI_DEB_SOURCE_VERSION=""
+MALI_DRIVER_VERSION=""
+MALI_SOURCE_REPO=""
+MALI_SOURCE_REF=""
+MALI_DISTRO=""
+MALI_ARCH=""
+MALI_ALLOW_UNVERIFIED_ELF=false
+MALI_FORCE_UNINSTALL=false
+MALI_STAGING_DIR=""
+MALI_BACKUP_PREFIX=""
+MALI_FINAL_PREFIX=""
+MALI_ROLLBACK_MANIFEST=""
+MALI_RESOLVED_DRIRC=""
+DETECTED_DISTRO="debian13"
+ADRENO_MEDIA_DOWNLOADED=false
+LEGACY_COMPAT_ROLLBACK_ACTIVE=false
+LEGACY_COMPAT_ROLLBACK_DIR=""
+LEGACY_COMPAT_UNINSTALL_ACTIVE=false
+LEGACY_COMPAT_UNINSTALL_DIR=""
+LEGACY_COMPAT_VERSION=""
+LEGACY_COMPAT_DEPS=""
+LEGACY_COMPAT_DEB=""
+readonly MALI_DISTRIBUTION_TAG="mesa-for-android-container"
+readonly MALI_DISTRIBUTION_MANIFEST_NAME="mali-kbase-distribution-manifest"
+
+# Optional rooted target used by offline tests and isolated image tooling.
+# Production defaults to "/" and preserves every absolute path unchanged.
+system_root() {
+    local root="${DROIDSPACES_SYSTEM_ROOT:-/}"
+    [[ "$root" == /* && "$root" != *$'\n'* && "$root" != *$'\r'* && "$root" != *'..'* ]] || \
+        die "无效的 DROIDSPACES_SYSTEM_ROOT：$root" "Invalid DROIDSPACES_SYSTEM_ROOT: $root"
+    root="${root%/}"
+    printf '%s' "$root"
+}
+
+rooted_path() {
+    printf '%s%s' "$(system_root)" "$1"
+}
+
+run_as_system_root_allowed() {
+    (( EUID == 0 )) && return 0
+    local root
+    root="$(system_root)"
+    [[ -n "$root" ]]
+}
+
+get_install_mode() {
+    if declare -F gpu_install_mode >/dev/null 2>&1; then
+        gpu_install_mode
+        return $?
+    fi
+    local file content
+    file="${DROIDSPACES_GPU_INSTALL_MODE_FILE:-/etc/droidspaces/gpu-install-mode}"
+    if [[ ! -e "$file" && ! -L "$file" ]]; then
+        printf 'legacy'
+        return 0
+    fi
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 1
+    content="$(cat -- "$file")" || return 1
+    content="${content//$'\r'/}"
+    content="${content//$'\n'/}"
+    case "$content" in
+        universal|legacy) printf '%s' "$content" ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_work_dir() {
+    if [[ -z "${WORK_DIR:-}" ]]; then
+        WORK_DIR="$(mktemp -d -t install-mesa.XXXXXXXX)" || die \
+            "无法创建临时目录。" "Unable to create a temporary directory."
+        chmod 0700 "$WORK_DIR" || die \
+            "无法保护临时目录。" "Unable to secure the temporary directory."
+    fi
+}
 
 detect_language() {
     local locale_name="${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}"
@@ -158,9 +249,23 @@ video_restart_notice() {
 }
 
 mesa_archive_version() {
-    local version="${ARCHIVE_NAME#mesa-for-android-container_}"
+    local archive_name="${1:-$ARCHIVE_NAME}"
+    local version="$archive_name"
+    case "$version" in
+        Adreno-lfdevs_*) version="${version#Adreno-lfdevs_}" ;;
+        mesa-for-android-container_*) version="${version#mesa-for-android-container_}" ;;
+        *) return 1 ;;
+    esac
     case "$version" in
         *_archlinux_arm64.tar) version="${version%_archlinux_arm64.tar}" ;;
+        *_debian12_arm64.tar.gz) version="${version%_debian12_arm64.tar.gz}" ;;
+        *_debian13_arm64.tar.gz) version="${version%_debian13_arm64.tar.gz}" ;;
+        *_ubuntu24.04_arm64.tar.gz) version="${version%_ubuntu24.04_arm64.tar.gz}" ;;
+        *_ubuntu25.10_arm64.tar.gz) version="${version%_ubuntu25.10_arm64.tar.gz}" ;;
+        *_ubuntu26.04_arm64.tar.gz) version="${version%_ubuntu26.04_arm64.tar.gz}" ;;
+        *_fedora43_arm64.tar.gz) version="${version%_fedora43_arm64.tar.gz}" ;;
+        *_fedora44_arm64.tar.gz) version="${version%_fedora44_arm64.tar.gz}" ;;
+        *_fedora45_arm64.tar.gz) version="${version%_fedora45_arm64.tar.gz}" ;;
         *_debian_bookworm_arm64.tar.gz) version="${version%_debian_bookworm_arm64.tar.gz}" ;;
         *_debian_trixie_arm64.tar.gz) version="${version%_debian_trixie_arm64.tar.gz}" ;;
         *_ubuntu_noble_arm64.tar.gz) version="${version%_ubuntu_noble_arm64.tar.gz}" ;;
@@ -171,6 +276,7 @@ mesa_archive_version() {
         *_fedora_45_arm64.tar.gz) version="${version%_fedora_45_arm64.tar.gz}" ;;
         *) return 1 ;;
     esac
+    [[ -n "$version" ]] || return 1
     printf '%s' "$version"
 }
 
@@ -191,6 +297,39 @@ $(msg '用法' 'Usage'): $0
   --choose-version  $(msg '交互选择 Mesa 版本' 'Choose a Mesa version interactively')
   --mesa-only   $(msg '只操作 Mesa 驱动' 'Operate on Mesa only')
   --media-only  $(msg '只操作最新媒体解码驱动' 'Operate on the latest media decode driver only')
+  --install-mali <mali-lfdevs|mali-alhkxsj>
+                $(msg '安装隔离前缀 Mali Kbase 驱动' 'Install Mali Kbase driver into an isolated prefix')
+  --uninstall-mali <mali-lfdevs|mali-alhkxsj>
+                $(msg '卸载隔离前缀 Mali Kbase 驱动' 'Uninstall isolated Mali Kbase driver')
+  --install-adreno
+                $(msg '安装隔离前缀高通 Adreno (KGSL/Turnip/Zink) 驱动（通用镜像）' 'Install isolated Adreno (KGSL/Turnip/Zink) driver for universal images')
+  --uninstall-adreno
+                $(msg '卸载隔离前缀高通 Adreno 驱动（通用镜像）' 'Uninstall isolated Adreno driver from universal images')
+  --install-turnip-icd-compat
+                $(msg '为旧版覆盖安装镜像安装受 dpkg 管理的 droidspaces-turnip-icd 兼容包（Provides: vulkan-icd）' 'Install the dpkg-managed droidspaces-turnip-icd compatibility package for legacy overlay images')
+  --uninstall-turnip-icd-compat
+                $(msg '安全卸载 droidspaces-turnip-icd 兼容包（存在依赖应用时拒绝）' 'Safely uninstall droidspaces-turnip-icd (refuses if installed apps depend on it)')
+  --force       $(msg '强制卸载当前激活的 Mali 驱动（无可用替代驱动时清理状态）' 'Force uninstall even if active with no fallback driver')
+  --archive <tar.gz>
+                $(msg '使用本地离线 tar.gz 安装 Mali 驱动' 'Install Mali driver from an offline tar.gz archive')
+  --debs <vk.deb> [gl.deb]
+                $(msg '使用本地离线 .deb 包安装 Mali 驱动' 'Install Mali driver from offline .deb packages')
+  --driver-version <ver>
+                $(msg '指定 Mali 驱动版本号' 'Override Mali driver version metadata')
+  --source-repo <repo>
+                $(msg '指定源码仓库元数据' 'Specify source repository metadata')
+  --source-ref <ref>
+                $(msg '指定源码分支/提交/标签元数据' 'Specify source ref metadata')
+  --distro <distro>
+                $(msg '指定发行版元数据' 'Specify distribution metadata')
+  --arch <arch>
+                $(msg '指定目标架构元数据 (arm64/aarch64)' 'Specify target architecture metadata (arm64/aarch64)')
+  --allow-unverified-elf
+                $(msg '允许跳过宿主 ldd 验证并标记为 unverified（仍严格校验 AArch64 架构与符号）' 'Skip host ldd runtime check and mark unverified (still enforces AArch64 ELF & symbols)')
+  --register-adreno-manifest
+                $(msg '注册系统 Adreno/KGSL Mesa 驱动清单' 'Register system Adreno/KGSL Mesa driver manifest')
+  --register-software-manifest
+                $(msg '注册系统软件渲染 (llvmpipe/lavapipe) 清单' 'Register system software renderer manifest')
   -h, --help    $(msg '显示此帮助。' 'Show this help.')
 
 $(msg '未指定下载源时，将测试三个源并提示选择。' 'Without a source option, all three sources are probed before prompting.')
@@ -208,36 +347,137 @@ set_download_source_argument() {
 }
 
 parse_arguments() {
-    local argument
-
-    for argument in "$@"; do
-        case "$argument" in
+    while (($# > 0)); do
+        case "$1" in
             -1|--1)
                 set_download_source_argument "1"
+                shift
                 ;;
             -2|--2)
                 set_download_source_argument "2"
+                shift
                 ;;
             -3|--3)
                 set_download_source_argument "3"
+                shift
                 ;;
             --uninstall)
                 UNINSTALL=true
+                shift
                 ;;
-            --choose-version) CHOOSE_VERSION=true ;;
+            --choose-version)
+                CHOOSE_VERSION=true
+                shift
+                ;;
             --mesa-only)
                 [[ "$INSTALL_SCOPE" != media ]] || die '不能同时选择两种单独安装模式。' 'Conflicting component modes.'
-                INSTALL_SCOPE=mesa ;;
+                INSTALL_SCOPE=mesa
+                shift
+                ;;
             --media-only)
                 [[ "$INSTALL_SCOPE" != mesa ]] || die '不能同时选择两种单独安装模式。' 'Conflicting component modes.'
-                INSTALL_SCOPE=media ;;
+                INSTALL_SCOPE=media
+                shift
+                ;;
+            --install-mali)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--install-mali 需要提供方参数。' '--install-mali requires a provider.'
+                [[ -z "$MALI_ACTION" ]] || die '冲突的 Mali 操作参数。' 'Conflicting Mali action options.'
+                MALI_ACTION=install
+                MALI_PROVIDER="$2"
+                shift 2
+                ;;
+            --install-adreno)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的驱动操作参数。' 'Conflicting driver action options.'
+                MALI_ACTION=install
+                MALI_PROVIDER=adreno
+                shift
+                ;;
+            --uninstall-adreno)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的驱动操作参数。' 'Conflicting driver action options.'
+                MALI_ACTION=uninstall
+                MALI_PROVIDER=adreno
+                shift
+                ;;
+            --install-turnip-icd-compat)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的驱动操作参数。' 'Conflicting driver action options.'
+                MALI_ACTION=install-turnip-icd-compat
+                shift
+                ;;
+            --uninstall-turnip-icd-compat)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的驱动操作参数。' 'Conflicting driver action options.'
+                MALI_ACTION=uninstall-turnip-icd-compat
+                shift
+                ;;
+            --uninstall-mali)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--uninstall-mali 需要提供方参数。' '--uninstall-mali requires a provider.'
+                [[ -z "$MALI_ACTION" ]] || die '冲突的 Mali 操作参数。' 'Conflicting Mali action options.'
+                MALI_ACTION=uninstall
+                MALI_PROVIDER="$2"
+                shift 2
+                ;;
+            --register-adreno-manifest)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的操作参数。' 'Conflicting action options.'
+                MALI_ACTION=register-adreno
+                shift
+                ;;
+            --register-software-manifest)
+                [[ -z "$MALI_ACTION" ]] || die '冲突的操作参数。' 'Conflicting action options.'
+                MALI_ACTION=register-software
+                shift
+                ;;
+            --archive)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--archive 需要文件路径。' '--archive requires a file path.'
+                MALI_ARCHIVE="$2"
+                shift 2
+                ;;
+            --debs)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--debs 需要至少一个 .deb 文件。' '--debs requires at least one .deb path.'
+                shift
+                while (($# > 0)) && [[ "$1" != -* ]]; do
+                    MALI_DEBS+=("$1")
+                    shift
+                done
+                ;;
+            --driver-version)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--driver-version 需要版本号。' '--driver-version requires a value.'
+                MALI_DRIVER_VERSION="$2"
+                shift 2
+                ;;
+            --source-repo)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--source-repo 需要仓库参数。' '--source-repo requires a value.'
+                MALI_SOURCE_REPO="$2"
+                shift 2
+                ;;
+            --source-ref)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--source-ref 需要引用参数。' '--source-ref requires a value.'
+                MALI_SOURCE_REF="$2"
+                shift 2
+                ;;
+            --distro)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--distro 需要发行版参数。' '--distro requires a value.'
+                MALI_DISTRO="$2"
+                shift 2
+                ;;
+            --arch)
+                (($# >= 2)) && [[ -n "$2" ]] || die '--arch 需要架构参数。' '--arch requires a value.'
+                MALI_ARCH="$2"
+                shift 2
+                ;;
+            --allow-unverified-elf)
+                MALI_ALLOW_UNVERIFIED_ELF=true
+                shift
+                ;;
+            --force)
+                MALI_FORCE_UNINSTALL=true
+                shift
+                ;;
             -h|--help)
                 usage
                 exit 0
                 ;;
             *)
-                die "不支持的参数：${argument}。可用参数为 -1/--1、-2/--2、-3/--3。" \
-                    "Unsupported argument: ${argument}. Valid arguments are -1/--1, -2/--2, and -3/--3."
+                die "不支持的参数：${1}。可用参数为 -1/--1、-2/--2、-3/--3。" \
+                    "Unsupported argument: ${1}. Valid arguments are -1/--1, -2/--2, and -3/--3."
                 ;;
         esac
     done
@@ -405,6 +645,14 @@ restore_preserved_media() {
 
 cleanup() {
     local restore_failed=false
+    if declare -F legacy_compat_rollback_update >/dev/null 2>&1 && \
+        [[ "${LEGACY_COMPAT_ROLLBACK_ACTIVE:-false}" == true ]]; then
+        legacy_compat_rollback_update || true
+    fi
+    if declare -F legacy_compat_restore_after_uninstall >/dev/null 2>&1 && \
+        [[ "${LEGACY_COMPAT_UNINSTALL_ACTIVE:-false}" == true ]]; then
+        legacy_compat_restore_after_uninstall || true
+    fi
     if ! restore_preserved_media; then
         restore_failed=true
         printf '%s\n' "$(msg "媒体驱动恢复失败，备份保存在 $MEDIA_PRESERVED_FILE。" "Media driver restoration failed; backup retained at $MEDIA_PRESERVED_FILE.")" >&2
@@ -447,16 +695,19 @@ media_driver_install_dir_for_target() {
 }
 
 detect_target() {
-    [[ -r /etc/os-release ]] || die \
+    local os_release
+    os_release="$(rooted_path /etc/os-release)"
+    [[ -r "$os_release" ]] || die \
         "无法读取 /etc/os-release。" "Unable to read /etc/os-release."
 
     # shellcheck disable=SC1091
-    source /etc/os-release
+    source "$os_release"
     [[ -n "${ID:-}" ]] || die \
         "/etc/os-release 缺少 ID。" "/etc/os-release does not contain ID."
 
     local distro_id="${ID,,}"
     local version_id="${VERSION_ID:-}"
+    DETECTED_DISTRO="${distro_id}${version_id%%[!0-9]*}"
     # ArmadaOS (ID=armada*, Fedora based) counts as Fedora; VERSION_ID may carry a build suffix.
     if [[ "$distro_id" == armada* ]]; then
         distro_id=fedora
@@ -475,7 +726,7 @@ detect_target() {
             TARGET="Arch Linux"
             PACKAGE_MANAGER="pacman"
             ARCHIVE_KIND="tar"
-            ASSET_PATTERN='^mesa-for-android-container_[^/]+_archlinux_arm64\.tar$'
+            ASSET_PATTERN='^(Adreno-lfdevs|mesa-for-android-container)_[^/]+_archlinux_arm64\.tar$'
             ;;
         debian)
             case "$version_id" in
@@ -483,13 +734,13 @@ detect_target() {
                     TARGET="Debian 12"
                     PACKAGE_MANAGER="apt"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_debian_bookworm_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_debian12_arm64|mesa-for-android-container_[^/]+_debian_bookworm_arm64)\.tar\.gz$'
                     ;;
                 13*)
                     TARGET="Debian 13"
                     PACKAGE_MANAGER="apt"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_debian_trixie_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_debian13_arm64|mesa-for-android-container_[^/]+_debian_trixie_arm64)\.tar\.gz$'
                     ;;
                 *)
                     die "不支持当前系统 ${system_name}。仅支持 Debian 12、13。" \
@@ -503,19 +754,19 @@ detect_target() {
                     TARGET="Ubuntu 24.04"
                     PACKAGE_MANAGER="apt"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_ubuntu_noble_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_ubuntu24\.04_arm64|mesa-for-android-container_[^/]+_ubuntu_noble_arm64)\.tar\.gz$'
                     ;;
                 25.10*)
                     TARGET="Ubuntu 25.10"
                     PACKAGE_MANAGER="apt"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_ubuntu_questing_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_ubuntu25\.10_arm64|mesa-for-android-container_[^/]+_ubuntu_questing_arm64)\.tar\.gz$'
                     ;;
                 26.04*)
                     TARGET="Ubuntu 26.04"
                     PACKAGE_MANAGER="apt"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_ubuntu_resolute_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_ubuntu26\.04_arm64|mesa-for-android-container_[^/]+_ubuntu_resolute_arm64)\.tar\.gz$'
                     ;;
                 *)
                     die "不支持当前系统 ${system_name}。仅支持 Ubuntu 24.04、25.10、26.04。" \
@@ -529,19 +780,19 @@ detect_target() {
                     TARGET="Fedora 43"
                     PACKAGE_MANAGER="dnf"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_fedora_43_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_fedora43_arm64|mesa-for-android-container_[^/]+_fedora_43_arm64)\.tar\.gz$'
                     ;;
                 44*)
                     TARGET="Fedora 44"
                     PACKAGE_MANAGER="dnf"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_fedora_44_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_fedora44_arm64|mesa-for-android-container_[^/]+_fedora_44_arm64)\.tar\.gz$'
                     ;;
                 45*)
                     TARGET="Fedora 45"
                     PACKAGE_MANAGER="dnf"
                     ARCHIVE_KIND="tar.gz"
-                    ASSET_PATTERN='^mesa-for-android-container_[^/]+_fedora_45_arm64\.tar\.gz$'
+                    ASSET_PATTERN='^(Adreno-lfdevs_[^/]+_fedora45_arm64|mesa-for-android-container_[^/]+_fedora_45_arm64)\.tar\.gz$'
                     ;;
                 *)
                     die "不支持当前系统 ${system_name}。仅支持 Fedora 43/44/45。" \
@@ -554,7 +805,7 @@ detect_target() {
             ;;
     esac
 
-    MEDIA_DRIVER_INSTALL_DIR="$(media_driver_install_dir_for_target "$distro_id")" || die \
+    MEDIA_DRIVER_INSTALL_DIR="$(rooted_path "$(media_driver_install_dir_for_target "$distro_id")")" || die \
         "内部错误：无法确定 ${system_name} 的媒体解码驱动目录。" \
         "Internal error: could not determine the media decode driver directory for ${system_name}."
     MEDIA_DRIVER_INSTALL_PATH="${MEDIA_DRIVER_INSTALL_DIR}/${MEDIA_DRIVER_NAME}"
@@ -1575,27 +1826,46 @@ install_tar_gz() {
     ldconfig
 }
 
+media_install_error() {
+    printf '[install-mesa] %s: %s\n' \
+        "$(msg '错误' 'Error')" "$(msg "$1" "$2")" >&2
+}
+
 install_media_decode_driver() {
     ds_operation_phase driver
-    install -d -m 0755 "$MEDIA_DRIVER_INSTALL_DIR" || die \
-        "无法创建媒体解码驱动目录：${MEDIA_DRIVER_INSTALL_DIR}。" \
-        "Unable to create the media decode driver directory: ${MEDIA_DRIVER_INSTALL_DIR}."
-    MEDIA_DRIVER_TEMP_FILE="$(mktemp "${MEDIA_DRIVER_INSTALL_PATH}.tmp.XXXXXXXX")" || die \
-        "无法在目标目录创建媒体解码驱动临时文件。" \
-        "Unable to create a temporary media decode driver in the destination directory."
+    if ! install -d -m 0755 "$MEDIA_DRIVER_INSTALL_DIR"; then
+        media_install_error \
+            "无法创建媒体解码驱动目录：${MEDIA_DRIVER_INSTALL_DIR}。" \
+            "Unable to create the media decode driver directory: ${MEDIA_DRIVER_INSTALL_DIR}."
+        return 1
+    fi
+    if ! MEDIA_DRIVER_TEMP_FILE="$(mktemp "${MEDIA_DRIVER_INSTALL_PATH}.tmp.XXXXXXXX")"; then
+        MEDIA_DRIVER_TEMP_FILE=""
+        media_install_error \
+            "无法在目标目录创建媒体解码驱动临时文件。" \
+            "Unable to create a temporary media decode driver in the destination directory."
+        return 1
+    fi
     if ! install -m 0644 "$MEDIA_DRIVER_FILE" "$MEDIA_DRIVER_TEMP_FILE"; then
         rm -f -- "$MEDIA_DRIVER_TEMP_FILE"
-        die "无法写入媒体解码驱动。" "Unable to write the media decode driver."
+        MEDIA_DRIVER_TEMP_FILE=""
+        media_install_error \
+            "无法写入媒体解码驱动。" "Unable to write the media decode driver."
+        return 1
     fi
     if ! mv -f -- "$MEDIA_DRIVER_TEMP_FILE" "$MEDIA_DRIVER_INSTALL_PATH"; then
         rm -f -- "$MEDIA_DRIVER_TEMP_FILE"
-        die "无法安装媒体解码驱动。" "Unable to install the media decode driver."
+        MEDIA_DRIVER_TEMP_FILE=""
+        media_install_error \
+            "无法安装媒体解码驱动。" "Unable to install the media decode driver."
+        return 1
     fi
     MEDIA_DRIVER_TEMP_FILE=""
     record_video_version
     log "已安装视频编解码驱动: ${MEDIA_DRIVER_INSTALL_PATH} (${MEDIA_RELEASE_TAG})" \
         "Installed video codec driver: ${MEDIA_DRIVER_INSTALL_PATH} (${MEDIA_RELEASE_TAG})"
     video_restart_notice
+    return 0
 }
 
 is_elf_file() {
@@ -2093,7 +2363,8 @@ install_mesa() {
     fi
     if [[ "$INSTALL_SCOPE" == media ]]; then
         download_media_decode_driver
-        install_media_decode_driver
+        install_media_decode_driver || die \
+            "无法安装媒体解码驱动。" "Unable to install the media decode driver."
         ensure_runtime_shared_libraries media
         return 0
     fi
@@ -2115,6 +2386,11 @@ install_mesa() {
             "Downloaded ${ARCHIVE_NAME} failed SHA-256 verification."
     fi
     validate_archive_paths "$ARCHIVE_FILE"
+    if [[ "$PACKAGE_MANAGER" == apt ]]; then
+        legacy_compat_prepare_update || die \
+            "无法为现有 droidspaces-turnip-icd 准备升级回滚快照。" \
+            "Unable to prepare an upgrade rollback snapshot for the existing droidspaces-turnip-icd."
+    fi
     if [[ "$INSTALL_SCOPE" == all ]]; then
         download_media_decode_driver
     fi
@@ -2140,18 +2416,3980 @@ install_mesa() {
     configure_package_holds
     restore_preserved_media || die '无法恢复现有媒体驱动。' 'Could not restore the existing media driver.'
     if [[ "$INSTALL_SCOPE" == all ]]; then
-        install_media_decode_driver
+        install_media_decode_driver || die \
+            "无法安装媒体解码驱动。" "Unable to install the media decode driver."
     fi
     ensure_runtime_shared_libraries "$INSTALL_SCOPE"
     record_component_version "$(mesa_archive_version)"
+    auto_register_adreno_manifest "$(mesa_archive_version)"
+    if [[ "${LEGACY_COMPAT_ROLLBACK_ACTIVE:-false}" == true ]]; then
+        legacy_compat_sync_after_mesa_change
+    fi
+}
+
+require_gpu_common() {
+    if ! declare -F gpu_cfg_manifest_dir >/dev/null 2>&1; then
+        die "缺少 gpu-common.sh 共享库，无法执行通用 GPU 清单操作。" \
+            "gpu-common.sh library is missing; cannot manage universal GPU manifests."
+    fi
+}
+
+mali_can_write_directly() {
+    (( EUID == 0 )) && return 0
+    local prefix_root manifest_dir
+    prefix_root="$(gpu_cfg_prefix_root)"
+    manifest_dir="$(gpu_cfg_manifest_dir)"
+    [[ "$prefix_root" != /opt/droidspaces/gpu && "$manifest_dir" != /usr/share/droidspaces/gpu ]]
+}
+
+cleanup_mali_staging() {
+    if [[ -n "${MALI_STAGING_DIR:-}" && -d "$MALI_STAGING_DIR" ]]; then
+        rm -rf -- "$MALI_STAGING_DIR" || true
+    fi
+    MALI_STAGING_DIR=""
+}
+
+validate_mali_provider_name() {
+    case "$1" in
+        adreno|mali-lfdevs|mali-alhkxsj) return 0 ;;
+        *)
+            die "不支持的隔离驱动提供方：$1（应为 adreno、mali-lfdevs 或 mali-alhkxsj）。" \
+                "Unsupported isolated driver provider: $1 (expected adreno, mali-lfdevs or mali-alhkxsj)."
+            ;;
+    esac
+}
+
+isolated_provider_family() {
+    case "$1" in
+        adreno) printf 'adreno-kgsl' ;;
+        mali-lfdevs|mali-alhkxsj) printf 'mali-kbase' ;;
+        *) return 1 ;;
+    esac
+}
+
+isolated_provider_default_version() {
+    case "$1" in
+        mali-alhkxsj) printf '20261218-2' ;;
+        mali-lfdevs) printf 'pr153-c14ada1e' ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_elf64_aarch64_file() {
+    local file="$1"
+    local elf_identity elf_type_and_machine
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    elf_identity="$(od -An -tx1 -N6 "$file" 2>/dev/null | tr -d '[:space:]')" || return 1
+    elf_type_and_machine="$(od -An -tx1 -j16 -N4 "$file" 2>/dev/null | tr -d '[:space:]')" || return 1
+    # ELF64 LSB (02 01) + ET_DYN (03 00) + EM_AARCH64 (b7 00)
+    [[ "$elf_identity" == "7f454c460201" && "$elf_type_and_machine" == "0300b700" ]]
+}
+
+validate_deb_arm64() {
+    local deb="$1" arch=''
+    [[ -f "$deb" && ! -L "$deb" ]] || die "找不到 .deb 文件：$deb" "Missing .deb file: $deb"
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        arch="$(dpkg-deb -f "$deb" Architecture 2>/dev/null || true)"
+    else
+        arch="$(python3 - "$deb" <<'PY'
+import bz2, gzip, io, lzma, os, shutil, subprocess, sys, tarfile
+
+def decompress_member(name, raw):
+    if name.endswith(".gz"):
+        return gzip.decompress(raw)
+    if name.endswith(".xz"):
+        return lzma.decompress(raw)
+    if name.endswith(".bz2"):
+        return bz2.decompress(raw)
+    if name.endswith(".zst"):
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            return subprocess.check_output([zstd_bin, "-dc"], input=raw, stderr=subprocess.DEVNULL)
+        unzstd_bin = shutil.which("unzstd")
+        if unzstd_bin:
+            return subprocess.check_output([unzstd_bin, "-c"], input=raw, stderr=subprocess.DEVNULL)
+        try:
+            import compression.zstd as zstd
+            return zstd.decompress(raw)
+        except Exception:
+            sys.exit(1)
+    if name.endswith(".tar"):
+        return raw
+    sys.exit(1)
+
+def fail(_msg):
+    sys.exit(1)
+
+def ar_members(data):
+    if not data.startswith(b"!<arch>\n"):
+        fail("not an ar archive")
+    pos = 8
+    out = {}
+    gnu_strtab = None
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos + 60]
+        if hdr[58:60] != b"`\n":
+            fail("invalid ar header")
+        size_raw = hdr[48:58].strip()
+        if not size_raw or not all(48 <= b <= 57 for b in size_raw):
+            fail("invalid ar member size")
+        size = int(size_raw.decode("ascii"))
+        data_start = pos + 60
+        if data_start + size > len(data):
+            fail("truncated ar member")
+        member_data = data[data_start:data_start + size]
+        pos = data_start + size + (size % 2)
+        stripped = hdr[0:16].decode("ascii", "replace").strip()
+        if stripped == "//":
+            gnu_strtab = member_data
+            continue
+        if stripped in ("/", "/SYM64/"):
+            continue
+        if stripped.startswith("#1/"):
+            len_txt = stripped[3:]
+            if not len_txt or not all("0" <= c <= "9" for c in len_txt):
+                fail("invalid BSD ar filename length")
+            name_len = int(len_txt)
+            if name_len == 0 or name_len > len(member_data):
+                fail("invalid BSD ar filename length")
+            name = member_data[:name_len].rstrip(b"\x00").decode("utf-8", "replace")
+            if not name or "\x00" in name:
+                fail("invalid BSD ar filename")
+            member_data = member_data[name_len:]
+        elif stripped.startswith("/"):
+            off_txt = stripped[1:]
+            if not off_txt or not all("0" <= c <= "9" for c in off_txt):
+                fail("invalid GNU ar filename reference")
+            if gnu_strtab is None:
+                fail("missing GNU ar string table")
+            off = int(off_txt)
+            if off >= len(gnu_strtab):
+                fail("invalid GNU ar filename offset")
+            end = len(gnu_strtab)
+            for sep in (b"\n", b"/", b"\x00"):
+                idx = gnu_strtab.find(sep, off)
+                if idx != -1 and idx < end:
+                    end = idx
+            name = gnu_strtab[off:end].decode("utf-8", "replace").strip()
+            if not name:
+                fail("empty GNU ar filename")
+        else:
+            name = stripped.rstrip("/")
+            if not name:
+                fail("empty ar member name")
+        out[name] = member_data
+    if pos < len(data):
+        fail("truncated ar header")
+    return out
+
+with open(sys.argv[1], "rb") as fh:
+    members = ar_members(fh.read())
+ctrl = next((m for m in members if m.startswith("control.tar")), None)
+if not ctrl:
+    sys.exit(1)
+tar_bytes = decompress_member(ctrl, members[ctrl])
+with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+    for member in tf.getmembers():
+        if member.isfile() and os.path.normpath(member.name) == "control":
+            f = tf.extractfile(member)
+            if f:
+                for line in f.read().decode("utf-8", "replace").splitlines():
+                    if line.startswith("Architecture:"):
+                        print(line.split(":", 1)[1].strip())
+                        sys.exit(0)
+sys.exit(1)
+PY
+)" || arch=""
+    fi
+    [[ "$arch" == arm64 ]] || die \
+        "拒绝非 ARM64 架构的 .deb 包：$deb（Architecture=${arch:-unknown}，要求 arm64）。" \
+        "Refusing non-ARM64 .deb package: $deb (Architecture=${arch:-unknown}, expected arm64)."
+}
+
+validate_alhkxsj_dual_debs() {
+    local -a debs=("$@")
+    ((${#debs[@]} == 2)) || die \
+        "mali-alhkxsj 需要同时提供 Vulkan 与 GL/Zink 两个 .deb 包（当前 ${#debs[@]} 个）。" \
+        "mali-alhkxsj requires both Vulkan and GL/Zink .deb packages (got ${#debs[@]})."
+    local report
+    if ! report="$(python3 - "${debs[@]}" 2>&1 <<'PY'
+import bz2, gzip, hashlib, io, lzma, os, re, shutil, subprocess, sys, tarfile
+
+def fail(msg):
+    raise SystemExit(msg)
+
+def decompress_member(name, raw):
+    if name.endswith(".gz"):
+        return gzip.decompress(raw)
+    if name.endswith(".xz"):
+        return lzma.decompress(raw)
+    if name.endswith(".bz2"):
+        return bz2.decompress(raw)
+    if name.endswith(".zst"):
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            return subprocess.check_output([zstd_bin, "-dc"], input=raw, stderr=subprocess.DEVNULL)
+        unzstd_bin = shutil.which("unzstd")
+        if unzstd_bin:
+            return subprocess.check_output([unzstd_bin, "-c"], input=raw, stderr=subprocess.DEVNULL)
+        try:
+            import compression.zstd as zstd
+            return zstd.decompress(raw)
+        except Exception:
+            fail("cannot decompress zstd deb member")
+    if name.endswith(".tar"):
+        return raw
+    fail(f"unsupported deb member compression: {name}")
+
+def ar_members(data):
+    if not data.startswith(b"!<arch>\n"):
+        fail("not an ar archive")
+    pos = 8
+    out = {}
+    gnu_strtab = None
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos + 60]
+        if hdr[58:60] != b"`\n":
+            fail("invalid ar header")
+        size_raw = hdr[48:58].strip()
+        if not size_raw or not all(48 <= b <= 57 for b in size_raw):
+            fail("invalid ar member size")
+        size = int(size_raw.decode("ascii"))
+        data_start = pos + 60
+        if data_start + size > len(data):
+            fail("truncated ar member")
+        member_data = data[data_start:data_start + size]
+        pos = data_start + size + (size % 2)
+        stripped = hdr[0:16].decode("ascii", "replace").strip()
+        if stripped == "//":
+            gnu_strtab = member_data
+            continue
+        if stripped in ("/", "/SYM64/"):
+            continue
+        if stripped.startswith("#1/"):
+            len_txt = stripped[3:]
+            if not len_txt or not all("0" <= c <= "9" for c in len_txt):
+                fail("invalid BSD ar filename length")
+            name_len = int(len_txt)
+            if name_len == 0 or name_len > len(member_data):
+                fail("invalid BSD ar filename length")
+            name = member_data[:name_len].rstrip(b"\x00").decode("utf-8", "replace")
+            if not name or "\x00" in name:
+                fail("invalid BSD ar filename")
+            member_data = member_data[name_len:]
+        elif stripped.startswith("/"):
+            off_txt = stripped[1:]
+            if not off_txt or not all("0" <= c <= "9" for c in off_txt):
+                fail("invalid GNU ar filename reference")
+            if gnu_strtab is None:
+                fail("missing GNU ar string table")
+            off = int(off_txt)
+            if off >= len(gnu_strtab):
+                fail("invalid GNU ar filename offset")
+            end = len(gnu_strtab)
+            for sep in (b"\n", b"/", b"\x00"):
+                idx = gnu_strtab.find(sep, off)
+                if idx != -1 and idx < end:
+                    end = idx
+            name = gnu_strtab[off:end].decode("utf-8", "replace").strip()
+            if not name:
+                fail("empty GNU ar filename")
+        else:
+            name = stripped.rstrip("/")
+            if not name:
+                fail("empty ar member name")
+        out[name] = member_data
+    if pos < len(data):
+        fail("truncated ar header")
+    return out
+
+def parse_control(raw):
+    fields, last = {}, None
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith(" ") and last is not None:
+            fields[last] += "\n" + line.strip()
+        elif ":" in line:
+            key, val = line.split(":", 1)
+            last = key.strip()
+            if not last or last in fields:
+                fail("malformed or duplicate control field")
+            fields[last] = val.strip()
+    return fields
+
+def strip_outer_brackets(text, open_ch, close_ch, package):
+    out = []
+    depth = 0
+    paren_depth = 0
+    for ch in text:
+        if ch == "(" and depth == 0:
+            paren_depth += 1
+            out.append(ch)
+        elif ch == ")" and depth == 0:
+            if paren_depth == 0:
+                fail(f"{package}: malformed dependency clause: {text}")
+            paren_depth -= 1
+            out.append(ch)
+        elif paren_depth == 0 and ch == open_ch:
+            depth += 1
+        elif paren_depth == 0 and ch == close_ch:
+            if depth == 0:
+                fail(f"{package}: malformed dependency clause: {text}")
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    if depth != 0 or paren_depth != 0:
+        fail(f"{package}: malformed dependency clause: {text}")
+    return "".join(out)
+
+def validate_depends(package, text):
+    text = " ".join(text.split())
+    if not text:
+        return
+    for raw_clause in text.split(","):
+        raw_clause = raw_clause.strip()
+        if not raw_clause:
+            fail(f"{package}: empty dependency clause")
+        for alt in raw_clause.split("|"):
+            clause = alt.strip()
+            if not clause:
+                fail(f"{package}: empty dependency alternative")
+            clause = strip_outer_brackets(clause, "[", "]", package)
+            clause = strip_outer_brackets(clause, "<", ">", package).strip()
+            m = re.match(
+                r"^([a-z0-9][a-z0-9+.-]+)(:[a-z0-9-]+)?\s*"
+                r"(?:\((<<|<=|=|>=|>>|<|>)\s*([A-Za-z0-9.+:~_-]+)\))?$",
+                clause,
+            )
+            if not m:
+                fail(f"{package}: malformed dependency clause: {clause}")
+            dep = m.group(1)
+            if dep == package:
+                fail(f"{package}: package depends on itself")
+
+rows = []
+for deb in sys.argv[1:]:
+    try:
+        raw_deb = open(deb, "rb").read()
+    except OSError as exc:
+        fail(f"{deb}: {exc}")
+    members = ar_members(raw_deb)
+    ctrl_name = next((n for n in members if n.startswith("control.tar")), None)
+    data_name = next((n for n in members if n.startswith("data.tar")), None)
+    if not ctrl_name or not data_name:
+        fail(f"{deb}: missing control.tar or data.tar")
+    try:
+        ctrl_tar = tarfile.open(fileobj=io.BytesIO(decompress_member(ctrl_name, members[ctrl_name])), mode="r:")
+    except Exception as exc:
+        fail(f"{deb}: invalid control archive: {exc}")
+    control_raw = None
+    with ctrl_tar:
+        for member in ctrl_tar.getmembers():
+            if os.path.basename(member.name) == "control" and member.isfile():
+                control_raw = ctrl_tar.extractfile(member).read()
+                break
+    if control_raw is None:
+        fail(f"{deb}: missing control file")
+    fields = parse_control(control_raw)
+    package = fields.get("Package", "")
+    version = fields.get("Version", "")
+    arch = fields.get("Architecture", "")
+    depends = fields.get("Depends", "")
+    if not package or not re.match(r"^[a-z0-9][a-z0-9+.-]+$", package):
+        fail(f"{deb}: invalid Package field: {package!r}")
+    if not re.match(r"^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}$", version):
+        fail(f"{deb}: invalid Version field: {version!r}")
+    if arch != "arm64":
+        fail(f"{deb}: Architecture must be arm64, got {arch!r}")
+    validate_depends(package, depends)
+    try:
+        data_tar = tarfile.open(fileobj=io.BytesIO(decompress_member(data_name, members[data_name])), mode="r:")
+    except Exception as exc:
+        fail(f"{deb}: invalid data archive: {exc}")
+    names = []
+    with data_tar:
+        for member in data_tar.getmembers():
+            if not (member.isfile() or member.issym()):
+                continue
+            rel = member.name
+            while rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
+            if not rel or ".." in rel.split("/"):
+                fail(f"{deb}: unsafe payload path: {member.name}")
+            names.append(rel)
+    has_vk_icd = False
+    has_vk_lib = False
+    has_gl = False
+    for rel in names:
+        base = os.path.basename(rel)
+        rooted = "/" + rel
+        if re.search(r"/vulkan/icd\.d/[^/]+\.json$", rooted):
+            has_vk_icd = True
+        if re.match(r"^libvulkan[^/]*\.so(\.[0-9]+)*$", base):
+            has_vk_lib = True
+        if ("/dri/" in rooted or base.startswith(("libEGL_mesa", "libGLX_mesa", "libgbm"))) and \
+                re.match(r"^.+\.so(\.[0-9]+)*$", base):
+            has_gl = True
+    if has_vk_icd and has_vk_lib:
+        role = "vulkan"
+        if has_gl:
+            fail(f"{deb}: package mixes Vulkan and GL/Zink payloads")
+    elif has_vk_icd or has_vk_lib:
+        fail(f"{deb}: incomplete Vulkan package (requires both ICD JSON and libvulkan driver)")
+    elif has_gl:
+        role = "gl"
+    else:
+        fail(f"{deb}: unrecognized Mali package role (neither Vulkan ICD nor GL/Zink payload)")
+    sha = hashlib.sha256(raw_deb).hexdigest()
+    rows.append((role, package, version, arch, " ".join(depends.split()), sha, os.path.abspath(deb)))
+
+vk = [r for r in rows if r[0] == "vulkan"]
+gl = [r for r in rows if r[0] == "gl"]
+if len(vk) != 1 or len(gl) != 1:
+    fail("mali-alhkxsj requires exactly one Vulkan package and one GL/Zink package")
+if vk[0][1] == gl[0][1]:
+    fail("Vulkan and GL/Zink packages must have distinct Package names")
+if vk[0][2] != gl[0][2]:
+    fail(f"Vulkan/GL package version mismatch: {vk[0][2]} vs {gl[0][2]}")
+for row in (vk[0], gl[0]):
+    print("\x1f".join(row))
+PY
+    )"; then
+        die "mali-alhkxsj 双包校验失败：${report}" \
+            "mali-alhkxsj dual-package validation failed: ${report}"
+    fi
+
+    local role pkg ver arch deps sha path
+    local vk_path='' gl_path='' vk_sha='' gl_sha='' vk_ver='' gl_ver=''
+    local -a rows=()
+    while IFS=$'\x1f' read -r role pkg ver arch deps sha path; do
+        [[ -n "$role" ]] || continue
+        rows+=("$role")
+        case "$role" in
+            vulkan)
+                [[ -z "$vk_path" ]] || die "mali-alhkxsj 提供了多个 Vulkan 包。" "mali-alhkxsj provides multiple Vulkan packages."
+                vk_path="$path"; vk_sha="$sha"; vk_ver="$ver"
+                ;;
+            gl)
+                [[ -z "$gl_path" ]] || die "mali-alhkxsj 提供了多个 GL/Zink 包。" "mali-alhkxsj provides multiple GL/Zink packages."
+                gl_path="$path"; gl_sha="$sha"; gl_ver="$ver"
+                ;;
+            *) die "mali-alhkxsj 包含未知包角色：${role}" "mali-alhkxsj contains unknown package role: ${role}" ;;
+        esac
+    done <<< "$report"
+    [[ -n "$vk_path" && -n "$gl_path" ]] || die \
+        "mali-alhkxsj 缺少 Vulkan 或 GL/Zink 包。" "mali-alhkxsj is missing the Vulkan or GL/Zink package."
+    [[ "$vk_ver" == "$gl_ver" ]] || die \
+        "mali-alhkxsj 的 Vulkan 包版本（${vk_ver}）与 GL/Zink 包版本（${gl_ver}）不一致。" \
+        "mali-alhkxsj Vulkan package version (${vk_ver}) does not match GL/Zink package version (${gl_ver})."
+    MALI_ORDERED_DEBS=("$vk_path" "$gl_path")
+    MALI_DEB_SOURCE_VERSION="$vk_ver"
+    MALI_SOURCE_SHA256="sha256:${vk_sha}:${gl_sha}"
+}
+
+isolated_payload_trees_identical() {
+    local staging="$1" existing="$2"
+    python3 - "$staging" "$existing" <<'PY'
+import hashlib, os, stat, sys
+
+def snapshot(root):
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root)
+            if os.path.islink(path):
+                out[rel] = ("symlink", os.readlink(path))
+            elif os.path.isdir(path):
+                continue
+            elif os.path.isfile(path):
+                digest = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                out[rel] = ("file", stat.S_IMODE(os.lstat(path).st_mode), digest.hexdigest())
+            else:
+                out[rel] = ("other", None)
+    return out
+
+try:
+    left = snapshot(sys.argv[1])
+    right = snapshot(sys.argv[2])
+except OSError:
+    sys.exit(2)
+sys.exit(0 if left == right else 1)
+PY
+}
+
+mali_install_rollback_tx() {
+    local manifest_file="$1" selected_file="$2" policy_file="$3" snap_dir="$4"
+    local final_prefix="$5" backup_prefix="$6" prefix_installed="$7"
+    local candidate_manifest="$8" restore_media="${9:-false}"
+    gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+    gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+    gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+    [[ -z "$candidate_manifest" ]] || rm -f -- "$candidate_manifest" || true
+    if [[ "$prefix_installed" == true ]]; then
+        rm -rf -- "$final_prefix" || true
+    fi
+    if [[ -n "$backup_prefix" && -d "$backup_prefix" ]]; then
+        mv -Tf -- "$backup_prefix" "$final_prefix" || true
+    fi
+    if [[ "$restore_media" == true ]]; then
+        if restore_preserved_media; then
+            MEDIA_RESTORE_PENDING=false
+            [[ -z "$MEDIA_PRESERVED_DIR" ]] || rm -rf -- "$MEDIA_PRESERVED_DIR" || true
+        else
+            printf '[install-mesa] %s\n' "$(msg \
+                "警告：原媒体解码驱动恢复失败，备份保留在 ${MEDIA_PRESERVED_FILE:-<unset>}。" \
+                "Warning: failed to restore the previous media decode driver; backup retained at ${MEDIA_PRESERVED_FILE:-<unset>}.")" >&2
+        fi
+    fi
+}
+
+verify_extracted_symlinks() {
+    local root="$1" allow_abs="${2:-true}"
+    local err_msg
+    if ! err_msg="$(python3 - "$root" "$allow_abs" 2>&1 <<'PY'
+import errno, os, sys
+
+root_real = os.path.realpath(sys.argv[1])
+allow_abs = sys.argv[2] == "true"
+
+def fail(msg):
+    raise SystemExit(msg)
+
+def resolve_in_root(target_path, max_links=40):
+    rel = os.path.relpath(target_path, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        fail(f"path escapes root: {target_path}")
+    parts = [] if rel == "." else [p for p in rel.split(os.sep) if p and p != "."]
+    cur = root_real
+    links_followed = 0
+    used_abs = False
+    while parts:
+        part = parts.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if cur == root_real:
+                fail(f"symlink escapes root: {target_path}")
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            links_followed += 1
+            if links_followed > max_links:
+                fail(f"symlink loop or excessive depth: {target_path}")
+            raw = os.readlink(nxt)
+            if not raw or "\x00" in raw:
+                fail(f"unsafe symlink: {nxt}")
+            if os.path.isabs(raw):
+                if not allow_abs:
+                    fail(f"unexpected absolute symlink: {nxt} -> {raw}")
+                if ".." in raw.split("/") or raw == "/":
+                    fail(f"unsafe absolute symlink: {nxt} -> {raw}")
+                used_abs = True
+                cur = root_real
+                new_parts = [p for p in raw.lstrip("/").split("/") if p and p != "."]
+                parts = new_parts + parts
+            else:
+                new_parts = [p for p in raw.split("/") if p and p != "."]
+                parts = new_parts + parts
+        else:
+            cur = nxt
+    if cur != root_real and not cur.startswith(root_real + os.sep):
+        fail(f"resolved path escapes root: {target_path} -> {cur}")
+    return cur, used_abs
+
+for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        path = os.path.join(dirpath, name)
+        if not os.path.islink(path):
+            continue
+        _, used_abs = resolve_in_root(path)
+        if not used_abs:
+            try:
+                os.stat(path)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    fail(f"symlink loop or excessive depth: {path}")
+            real = os.path.realpath(path)
+            if real != root_real and not real.startswith(root_real + os.sep):
+                fail(f"symlink realpath escapes root: {path} -> {real}")
+PY
+    )"; then
+        die "解包产物包含逃逸或循环软链接：${err_msg}" \
+            "Extracted payload contains an escaping or cyclic symlink: ${err_msg}"
+    fi
+}
+
+extract_deb_to_dir() {
+    local deb="$1" dest="$2"
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        dpkg-deb -x "$deb" "$dest"
+        verify_extracted_symlinks "$dest" true
+    else
+        local err_msg
+        if ! err_msg="$(python3 - "$deb" "$dest" 2>&1 <<'PY'
+import bz2, errno, gzip, io, lzma, os, shutil, subprocess, sys, tarfile
+
+deb, dest = sys.argv[1], sys.argv[2]
+dest_real = os.path.realpath(dest)
+
+def fail(msg):
+    raise SystemExit(msg)
+
+def decompress_member(name, raw):
+    if name.endswith(".gz"):
+        return gzip.decompress(raw)
+    if name.endswith(".xz"):
+        return lzma.decompress(raw)
+    if name.endswith(".bz2"):
+        return bz2.decompress(raw)
+    if name.endswith(".zst"):
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            return subprocess.check_output([zstd_bin, "-dc"], input=raw, stderr=subprocess.DEVNULL)
+        unzstd_bin = shutil.which("unzstd")
+        if unzstd_bin:
+            return subprocess.check_output([unzstd_bin, "-c"], input=raw, stderr=subprocess.DEVNULL)
+        try:
+            import compression.zstd as zstd
+            return zstd.decompress(raw)
+        except Exception:
+            fail("cannot decompress zstd deb member")
+    if name.endswith(".tar"):
+        return raw
+    fail(f"unsupported deb member compression: {name}")
+
+def ar_members(data):
+    if not data.startswith(b"!<arch>\n"):
+        fail("not an ar archive")
+    pos = 8
+    out = {}
+    gnu_strtab = None
+    while pos + 60 <= len(data):
+        hdr = data[pos:pos + 60]
+        if hdr[58:60] != b"`\n":
+            fail("invalid ar header")
+        size_raw = hdr[48:58].strip()
+        if not size_raw or not all(48 <= b <= 57 for b in size_raw):
+            fail("invalid ar member size")
+        size = int(size_raw.decode("ascii"))
+        data_start = pos + 60
+        if data_start + size > len(data):
+            fail("truncated ar member")
+        member_data = data[data_start:data_start + size]
+        pos = data_start + size + (size % 2)
+        stripped = hdr[0:16].decode("ascii", "replace").strip()
+        if stripped == "//":
+            gnu_strtab = member_data
+            continue
+        if stripped in ("/", "/SYM64/"):
+            continue
+        if stripped.startswith("#1/"):
+            len_txt = stripped[3:]
+            if not len_txt or not all("0" <= c <= "9" for c in len_txt):
+                fail("invalid BSD ar filename length")
+            name_len = int(len_txt)
+            if name_len == 0 or name_len > len(member_data):
+                fail("invalid BSD ar filename length")
+            name = member_data[:name_len].rstrip(b"\x00").decode("utf-8", "replace")
+            if not name or "\x00" in name:
+                fail("invalid BSD ar filename")
+            member_data = member_data[name_len:]
+        elif stripped.startswith("/"):
+            off_txt = stripped[1:]
+            if not off_txt or not all("0" <= c <= "9" for c in off_txt):
+                fail("invalid GNU ar filename reference")
+            if gnu_strtab is None:
+                fail("missing GNU ar string table")
+            off = int(off_txt)
+            if off >= len(gnu_strtab):
+                fail("invalid GNU ar filename offset")
+            end = len(gnu_strtab)
+            for sep in (b"\n", b"/", b"\x00"):
+                idx = gnu_strtab.find(sep, off)
+                if idx != -1 and idx < end:
+                    end = idx
+            name = gnu_strtab[off:end].decode("utf-8", "replace").strip()
+            if not name:
+                fail("empty GNU ar filename")
+        else:
+            name = stripped.rstrip("/")
+            if not name:
+                fail("empty ar member name")
+        out[name] = member_data
+    if pos < len(data):
+        fail("truncated ar header")
+    return out
+
+def resolve_in_root(root_real, target_path, allow_abs=True, max_links=40):
+    rel = os.path.relpath(target_path, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        fail(f"path escapes root in deb: {target_path}")
+    parts = [] if rel == "." else [p for p in rel.split(os.sep) if p and p != "."]
+    cur = root_real
+    links_followed = 0
+    used_abs = False
+    while parts:
+        part = parts.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if cur == root_real:
+                fail(f"symlink escapes root in deb: {target_path}")
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            links_followed += 1
+            if links_followed > max_links:
+                fail(f"symlink loop or excessive depth in deb: {target_path}")
+            raw = os.readlink(nxt)
+            if not raw or "\x00" in raw:
+                fail(f"unsafe symlink in deb: {nxt}")
+            if os.path.isabs(raw):
+                if not allow_abs:
+                    fail(f"unexpected absolute symlink in deb: {nxt} -> {raw}")
+                if ".." in raw.split("/") or raw == "/":
+                    fail(f"unsafe absolute symlink in deb: {nxt} -> {raw}")
+                used_abs = True
+                cur = root_real
+                new_parts = [p for p in raw.lstrip("/").split("/") if p and p != "."]
+                parts = new_parts + parts
+            else:
+                new_parts = [p for p in raw.split("/") if p and p != "."]
+                parts = new_parts + parts
+        else:
+            cur = nxt
+    if cur != root_real and not cur.startswith(root_real + os.sep):
+        fail(f"resolved path escapes root in deb: {target_path} -> {cur}")
+    return cur, used_abs
+
+def verify_symlinks(root_real):
+    for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                continue
+            _, used_abs = resolve_in_root(root_real, path, allow_abs=True)
+            if not used_abs:
+                try:
+                    os.stat(path)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        fail(f"symlink loop or excessive depth in deb: {path}")
+                real = os.path.realpath(path)
+                if real != root_real and not real.startswith(root_real + os.sep):
+                    fail(f"symlink realpath escapes root in deb: {path} -> {real}")
+
+def ensure_safe_dir(root_real, rel_dir):
+    cur = root_real
+    for part in rel_dir.split("/"):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"refusing to traverse symlink directory in deb: {rel_dir}")
+        if not os.path.exists(cur):
+            os.mkdir(cur, 0o755)
+        elif not os.path.isdir(cur):
+            fail(f"non-directory path component in deb: {rel_dir}")
+    return cur
+
+def safe_rel(raw_name, is_dir):
+    if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
+        fail(f"unsafe path in deb: {raw_name}")
+    if ".." in raw_name.split("/"):
+        fail(f"unsafe path in deb: {raw_name}")
+    rel = raw_name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.rstrip("/")
+    if rel in ("", "."):
+        if is_dir:
+            return ""
+        fail(f"unsafe root entry in deb: {raw_name}")
+    target = os.path.normpath(os.path.join(dest_real, rel))
+    if not target.startswith(dest_real + os.sep):
+        fail(f"unsafe path in deb: {raw_name}")
+    return rel
+
+try:
+    with open(deb, "rb") as fh:
+        members = ar_members(fh.read())
+except OSError as exc:
+    fail(f"cannot read deb: {exc}")
+
+data_name = next((m for m in members if m.startswith("data.tar")), None)
+if not data_name:
+    fail("missing data.tar in deb")
+try:
+    tar_bytes = decompress_member(data_name, members[data_name])
+except Exception as exc:
+    fail(f"failed to decompress {data_name}: {exc}")
+
+with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+    entries = tf.getmembers()
+    if not entries:
+        fail("empty data.tar in deb")
+    validated = []
+    for m in entries:
+        if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
+            fail(f"unsupported special file in deb: {m.name}")
+        rel = safe_rel(m.name, m.isdir())
+        if not rel:
+            continue
+        target = os.path.normpath(os.path.join(dest_real, rel))
+        if m.issym():
+            link = m.linkname
+            if not link or "\x00" in link:
+                fail(f"unsafe symlink in deb: {m.name}")
+            if os.path.isabs(link):
+                if ".." in link.split("/") or link == "/":
+                    fail(f"unsafe absolute symlink in deb: {m.name} -> {link}")
+            else:
+                resolved = os.path.normpath(os.path.join(os.path.dirname(target), link))
+                if resolved != dest_real and not resolved.startswith(dest_real + os.sep):
+                    fail(f"escaping symlink in deb: {m.name} -> {link}")
+        elif m.islnk():
+            link = m.linkname
+            if not link or "\x00" in link or link.startswith("/") or ".." in link.split("/"):
+                fail(f"unsafe hardlink in deb: {m.name} -> {link}")
+            link_rel = link
+            while link_rel.startswith("./"):
+                link_rel = link_rel[2:]
+            link_target = os.path.normpath(os.path.join(dest_real, link_rel))
+            if not link_target.startswith(dest_real + os.sep):
+                fail(f"escaping hardlink in deb: {m.name} -> {link}")
+        validated.append((m, rel, target))
+
+    for m, rel, target in validated:
+        if m.isdir():
+            ensure_safe_dir(dest_real, rel)
+        elif m.isreg():
+            ensure_safe_dir(dest_real, os.path.dirname(rel))
+            if os.path.lexists(target):
+                if os.path.isdir(target) and not os.path.islink(target):
+                    fail(f"cannot overwrite directory with file in deb: {rel}")
+                os.unlink(target)
+            src = tf.extractfile(m)
+            if src is None:
+                fail(f"cannot read file in deb: {m.name}")
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                with os.fdopen(fd, "wb") as out_fh:
+                    shutil.copyfileobj(src, out_fh)
+            finally:
+                src.close()
+            os.chmod(target, (m.mode & 0o755) | 0o600)
+        elif m.issym():
+            ensure_safe_dir(dest_real, os.path.dirname(rel))
+            if os.path.lexists(target):
+                if os.path.isdir(target) and not os.path.islink(target):
+                    fail(f"cannot overwrite directory with symlink in deb: {rel}")
+                os.unlink(target)
+            os.symlink(m.linkname, target)
+        elif m.islnk():
+            ensure_safe_dir(dest_real, os.path.dirname(rel))
+            link_rel = m.linkname
+            while link_rel.startswith("./"):
+                link_rel = link_rel[2:]
+            link_target = os.path.normpath(os.path.join(dest_real, link_rel))
+            if not os.path.lexists(link_target) or os.path.islink(link_target) or not os.path.isfile(link_target):
+                fail(f"invalid hardlink target in deb: {m.name} -> {m.linkname}")
+            if not os.path.realpath(link_target).startswith(dest_real + os.sep):
+                fail(f"escaping hardlink target in deb: {m.name} -> {m.linkname}")
+            if os.path.lexists(target):
+                if os.path.isdir(target) and not os.path.islink(target):
+                    fail(f"cannot overwrite directory with hardlink in deb: {rel}")
+                os.unlink(target)
+            os.link(link_target, target)
+
+verify_symlinks(dest_real)
+PY
+        )"; then
+            die "无法解包 .deb 文件（${deb}）：${err_msg}" \
+                "Failed to extract .deb package (${deb}): ${err_msg}"
+        fi
+    fi
+}
+
+extract_mali_tarball_to_dir() {
+    local archive="$1" dest="$2"
+    local err_msg
+    if ! err_msg="$(python3 - "$archive" "$dest" 2>&1 <<'PY'
+import errno, os, re, shutil, subprocess, sys, tarfile, tempfile
+
+archive, dest = sys.argv[1], sys.argv[2]
+dest_real = os.path.realpath(dest)
+ARCH_META_FILES = {".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL", ".CHANGELOG"}
+ARCH_PKG_RE = re.compile(r"\.pkg\.tar(?:\.(?:zst|xz|gz|bz2))?$", re.IGNORECASE)
+
+def fail(msg):
+    raise SystemExit(msg)
+
+def resolve_in_root(root_real, target_path, allow_abs=True, max_links=40):
+    rel = os.path.relpath(target_path, root_real)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        fail(f"path escapes root in archive: {target_path}")
+    parts = [] if rel == "." else [p for p in rel.split(os.sep) if p and p != "."]
+    cur = root_real
+    links_followed = 0
+    used_abs = False
+    while parts:
+        part = parts.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if cur == root_real:
+                fail(f"symlink escapes root in archive: {target_path}")
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            links_followed += 1
+            if links_followed > max_links:
+                fail(f"symlink loop or excessive depth in archive: {target_path}")
+            raw = os.readlink(nxt)
+            if not raw or "\x00" in raw:
+                fail(f"unsafe symlink in archive: {nxt}")
+            if os.path.isabs(raw):
+                if not allow_abs:
+                    fail(f"unexpected absolute symlink in archive: {nxt} -> {raw}")
+                if ".." in raw.split("/") or raw == "/":
+                    fail(f"unsafe absolute symlink in archive: {nxt} -> {raw}")
+                used_abs = True
+                cur = root_real
+                new_parts = [p for p in raw.lstrip("/").split("/") if p and p != "."]
+                parts = new_parts + parts
+            else:
+                new_parts = [p for p in raw.split("/") if p and p != "."]
+                parts = new_parts + parts
+        else:
+            cur = nxt
+    if cur != root_real and not cur.startswith(root_real + os.sep):
+        fail(f"resolved path escapes root in archive: {target_path} -> {cur}")
+    return cur, used_abs
+
+def verify_symlinks(root_real):
+    for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                continue
+            _, used_abs = resolve_in_root(root_real, path, allow_abs=True)
+            if not used_abs:
+                try:
+                    os.stat(path)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        fail(f"symlink loop or excessive depth in archive: {path}")
+                real = os.path.realpath(path)
+                if real != root_real and not real.startswith(root_real + os.sep):
+                    fail(f"symlink realpath escapes root in archive: {path} -> {real}")
+
+def detect_format(path):
+    lower = os.path.basename(path).lower()
+    is_pkg = bool(ARCH_PKG_RE.search(lower))
+    try:
+        with open(path, "rb") as fh:
+            magic = fh.read(6)
+    except OSError as exc:
+        fail(f"cannot read archive {path}: {exc}")
+    if lower.endswith(".zst") or magic[:4] == b"\x28\xb5\x2f\xfd":
+        comp = "zst"
+    elif lower.endswith((".tar.gz", ".tgz", ".pkg.tar.gz")) or magic[:2] == b"\x1f\x8b":
+        comp = "gz"
+    elif lower.endswith(".xz") or magic == b"\xfd7zXZ\x00":
+        comp = "xz"
+    elif lower.endswith(".bz2") or magic[:3] == b"BZh":
+        comp = "bz2"
+    elif lower.endswith(".tar"):
+        comp = "none"
+    else:
+        fail(f"unsupported archive format: {path}")
+    return comp, is_pkg
+
+def ensure_safe_dir(root_real, rel_dir):
+    cur = root_real
+    for part in rel_dir.split("/"):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            fail(f"refusing to traverse symlink directory in archive: {rel_dir}")
+        if not os.path.exists(cur):
+            os.mkdir(cur, 0o755)
+        elif not os.path.isdir(cur):
+            fail(f"non-directory path component in archive: {rel_dir}")
+    return cur
+
+def safe_rel(raw_name, is_dir, root_real):
+    if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
+        fail(f"unsafe path in archive: {raw_name}")
+    if ".." in raw_name.split("/"):
+        fail(f"unsafe path in archive: {raw_name}")
+    rel = raw_name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.rstrip("/")
+    if rel in ("", "."):
+        if is_dir:
+            return ""
+        fail(f"unsafe root entry in archive: {raw_name}")
+    target = os.path.normpath(os.path.join(root_real, rel))
+    if not target.startswith(root_real + os.sep):
+        fail(f"unsafe path in archive: {raw_name}")
+    return rel
+
+def validate_member(m, root_real):
+    if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
+        fail(f"unsupported special file in archive: {m.name}")
+    rel = safe_rel(m.name, m.isdir(), root_real)
+    if not rel:
+        return "", ""
+    target = os.path.normpath(os.path.join(root_real, rel))
+    if m.issym():
+        link = m.linkname
+        if not link or "\x00" in link:
+            fail(f"unsafe symlink in archive: {m.name}")
+        if os.path.isabs(link):
+            if ".." in link.split("/") or link == "/":
+                fail(f"unsafe absolute symlink in archive: {m.name} -> {link}")
+        else:
+            resolved = os.path.normpath(os.path.join(os.path.dirname(target), link))
+            if resolved != root_real and not resolved.startswith(root_real + os.sep):
+                fail(f"escaping symlink in archive: {m.name} -> {link}")
+    elif m.islnk():
+        link = m.linkname
+        if not link or "\x00" in link or link.startswith("/") or ".." in link.split("/"):
+            fail(f"unsafe hardlink in archive: {m.name} -> {link}")
+        link_rel = link
+        while link_rel.startswith("./"):
+            link_rel = link_rel[2:]
+        link_target = os.path.normpath(os.path.join(root_real, link_rel))
+        if not link_target.startswith(root_real + os.sep):
+            fail(f"escaping hardlink in archive: {m.name} -> {link}")
+    return rel, target
+
+def extract_member(tf, m, rel, target, root_real):
+    if m.isdir():
+        ensure_safe_dir(root_real, rel)
+    elif m.isreg():
+        ensure_safe_dir(root_real, os.path.dirname(rel))
+        if os.path.lexists(target):
+            if os.path.isdir(target) and not os.path.islink(target):
+                fail(f"cannot overwrite directory with file in archive: {rel}")
+            os.unlink(target)
+        src = tf.extractfile(m)
+        if src is None:
+            fail(f"cannot read file in archive: {m.name}")
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as out_fh:
+                shutil.copyfileobj(src, out_fh)
+        finally:
+            src.close()
+        os.chmod(target, (m.mode & 0o755) | 0o600)
+    elif m.issym():
+        ensure_safe_dir(root_real, os.path.dirname(rel))
+        if os.path.lexists(target):
+            if os.path.isdir(target) and not os.path.islink(target):
+                fail(f"cannot overwrite directory with symlink in archive: {rel}")
+            os.unlink(target)
+        os.symlink(m.linkname, target)
+    elif m.islnk():
+        ensure_safe_dir(root_real, os.path.dirname(rel))
+        link_rel = m.linkname
+        while link_rel.startswith("./"):
+            link_rel = link_rel[2:]
+        link_target = os.path.normpath(os.path.join(root_real, link_rel))
+        if not os.path.lexists(link_target) or os.path.islink(link_target) or not os.path.isfile(link_target):
+            fail(f"invalid hardlink target in archive: {m.name} -> {m.linkname}")
+        if not os.path.realpath(link_target).startswith(root_real + os.sep):
+            fail(f"escaping hardlink target in archive: {m.name} -> {m.linkname}")
+        if os.path.lexists(target):
+            if os.path.isdir(target) and not os.path.islink(target):
+                fail(f"cannot overwrite directory with hardlink in archive: {rel}")
+            os.unlink(target)
+        os.link(link_target, target)
+
+def open_zst_stream(path):
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        proc = subprocess.Popen([zstd_bin, "-dc", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return proc.stdout, proc
+    unzstd_bin = shutil.which("unzstd")
+    if unzstd_bin:
+        proc = subprocess.Popen([unzstd_bin, "-c", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return proc.stdout, proc
+    try:
+        import compression.zstd as zstd
+        return zstd.open(path, "rb"), None
+    except Exception:
+        pass
+    bsdtar_bin = shutil.which("bsdtar")
+    if bsdtar_bin:
+        proc = subprocess.Popen([bsdtar_bin, "-cf", "-", "@" + os.path.abspath(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return proc.stdout, proc
+    fail(f"missing zstd/bsdtar tool to extract zstd archive: {path}")
+
+def extract_single_tar(path, comp, root_real, skip_arch_meta):
+    proc = None
+    stream = None
+    payload_count = 0
+    try:
+        if comp == "zst":
+            stream, proc = open_zst_stream(path)
+            tf = tarfile.open(fileobj=stream, mode="r|")
+        else:
+            mode = {"gz": "r:gz", "xz": "r:xz", "bz2": "r:bz2", "none": "r:"}[comp]
+            tf = tarfile.open(path, mode=mode)
+        with tf:
+            for m in tf:
+                rel, target = validate_member(m, root_real)
+                if not rel:
+                    continue
+                if skip_arch_meta and rel in ARCH_META_FILES:
+                    continue
+                extract_member(tf, m, rel, target, root_real)
+                if not m.isdir():
+                    payload_count += 1
+        if proc is not None:
+            proc.stdout.close()
+            rc = proc.wait()
+            proc = None
+            if rc != 0:
+                fail(f"decompression failed for archive: {path}")
+        elif stream is not None:
+            stream.close()
+            stream = None
+    except tarfile.TarError as exc:
+        fail(f"unable to read archive {path}: {exc}")
+    finally:
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            proc.wait()
+        elif stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if payload_count == 0:
+        fail(f"archive contains no payload files: {path}")
+    verify_symlinks(root_real)
+
+comp, is_pkg = detect_format(archive)
+if comp == "none" and not is_pkg:
+    try:
+        outer_tf = tarfile.open(archive, mode="r:")
+    except tarfile.TarError as exc:
+        fail(f"unable to read tar archive {archive}: {exc}")
+    with outer_tf:
+        entries = outer_tf.getmembers()
+        if not entries:
+            fail(f"archive is empty: {archive}")
+        validated = []
+        pkg_members = []
+        for m in entries:
+            rel, target = validate_member(m, dest_real)
+            if not rel:
+                continue
+            validated.append((m, rel, target))
+            if not m.isdir() and ARCH_PKG_RE.search(rel):
+                pkg_members.append((m, rel))
+        if pkg_members:
+            for m, rel, _ in validated:
+                if m.isdir():
+                    continue
+                if not m.isreg() or "/" in rel or not (ARCH_PKG_RE.search(rel) or rel.lower().endswith(".sig")):
+                    fail(f"Arch bundle contains unexpected or unsafe entry: {m.name}")
+            with tempfile.TemporaryDirectory(prefix="install-mali-archpkg-") as pkg_tmp:
+                pkg_tmp_real = os.path.realpath(pkg_tmp)
+                extracted_pkgs = []
+                for m, rel in sorted(pkg_members, key=lambda item: item[1]):
+                    pkg_dest = os.path.normpath(os.path.join(pkg_tmp_real, rel))
+                    extract_member(outer_tf, m, rel, pkg_dest, pkg_tmp_real)
+                    extracted_pkgs.append(pkg_dest)
+                for pkg_path in extracted_pkgs:
+                    pkg_comp, _ = detect_format(pkg_path)
+                    extract_single_tar(pkg_path, pkg_comp, dest_real, skip_arch_meta=True)
+            verify_symlinks(dest_real)
+        else:
+            payload_count = 0
+            for m, rel, target in validated:
+                extract_member(outer_tf, m, rel, target, dest_real)
+                if not m.isdir():
+                    payload_count += 1
+            if payload_count == 0:
+                fail(f"archive contains no payload files: {archive}")
+            verify_symlinks(dest_real)
+else:
+    extract_single_tar(archive, comp, dest_real, skip_arch_meta=is_pkg)
+PY
+    )"; then
+        die "无法解包驱动归档（${archive}）：${err_msg}" \
+            "Unable to extract driver archive (${archive}): ${err_msg}"
+    fi
+}
+
+validate_elf_exports_vk_icd() {
+    local file="$1"
+    if command -v readelf >/dev/null 2>&1; then
+        LC_ALL=C readelf -W --dyn-syms "$file" 2>/dev/null | awk '
+            { gsub(/\[[^]]*\]/, "") }
+            ($4 == "FUNC" || $4 == "IFUNC") &&
+            ($5 == "GLOBAL" || $5 == "WEAK") &&
+            ($6 == "DEFAULT" || $6 == "PROTECTED") &&
+            $7 != "UND" &&
+            $8 ~ /^vk_icdGetInstanceProcAddr(@.*)?$/ { found = 1; exit 0 }
+            END { exit !found }
+        '
+        return $?
+    elif command -v nm >/dev/null 2>&1; then
+        LC_ALL=C nm -D --defined-only "$file" 2>/dev/null | awk '
+            ($2 == "T" || $2 == "W" || $2 == "i") &&
+            $3 ~ /^vk_icdGetInstanceProcAddr(@.*)?$/ { found = 1; exit 0 }
+            END { exit !found }
+        '
+        return $?
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$file" <<'PY'
+import struct, sys
+
+data = open(sys.argv[1], "rb").read()
+if len(data) < 64 or data[:4] != b"\x7fELF":
+    sys.exit(1)
+ei_class = data[4]
+ei_data = data[5]
+endian = "<" if ei_data == 1 else ">" if ei_data == 2 else None
+if endian is None:
+    sys.exit(1)
+if ei_class == 2:
+    e_shoff, = struct.unpack_from(endian + "Q", data, 40)
+    e_shentsize, e_shnum = struct.unpack_from(endian + "HH", data, 58)
+elif ei_class == 1:
+    e_shoff, = struct.unpack_from(endian + "I", data, 32)
+    e_shentsize, e_shnum = struct.unpack_from(endian + "HH", data, 46)
+else:
+    sys.exit(1)
+
+sections = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    if ei_class == 2:
+        _, sh_type, _, _, sh_offset, sh_size, sh_link, _, _, sh_entsize = struct.unpack_from(endian + "IIQQQQIIQQ", data, off)
+    else:
+        _, sh_type, _, _, sh_offset, sh_size, sh_link, _, _, sh_entsize = struct.unpack_from(endian + "IIIIIIIIII", data, off)
+    sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+
+for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
+    if sh_type != 11 or sh_link >= len(sections):  # SHT_DYNSYM
+        continue
+    _, str_off, str_size, _, _ = sections[sh_link]
+    dynstr = data[str_off:str_off + str_size]
+    entsize = sh_entsize or (24 if ei_class == 2 else 16)
+    count = sh_size // entsize
+    for j in range(count):
+        soff = sh_offset + j * entsize
+        if ei_class == 2:
+            st_name, st_info, st_other, st_shndx, _, _ = struct.unpack_from(endian + "IBBHQQ", data, soff)
+        else:
+            st_name, _, _, st_info, st_other, st_shndx = struct.unpack_from(endian + "IIIBBH", data, soff)
+        if st_shndx == 0:
+            continue
+        bind = st_info >> 4
+        sym_type = st_info & 0xF
+        vis = st_other & 0x3
+        if bind not in (1, 2) or sym_type not in (2, 10) or vis not in (0, 3):
+            continue
+        end = dynstr.find(b"\x00", st_name)
+        name = dynstr[st_name:end if end != -1 else len(dynstr)].decode("ascii", "ignore")
+        if name == "vk_icdGetInstanceProcAddr" or name.startswith("vk_icdGetInstanceProcAddr@"):
+            sys.exit(0)
+sys.exit(1)
+PY
+        return $?
+    else
+        return 1
+    fi
+}
+
+mali_stage_has_dri_so() {
+    local staging="$1" target_name="$2"
+    shift 2
+    (($# > 0)) || return 1
+    local staging_real dri_dir cand resolved
+    staging_real="$(readlink -f -- "$staging" 2>/dev/null || printf '%s' "$staging")"
+    for dri_dir in "$@"; do
+        cand="$dri_dir/$target_name"
+        [[ -e "$cand" || -L "$cand" ]] || continue
+        resolved="$cand"
+        if [[ -L "$resolved" ]]; then
+            resolved="$(readlink -f -- "$resolved" 2>/dev/null || true)"
+            case "$resolved" in
+                "$staging_real"/*) ;;
+                *) continue ;;
+            esac
+        fi
+        if validate_elf64_aarch64_file "$resolved"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+isolated_relocate_staging_symlinks() {
+    local staging="$1"
+    python3 - "$staging" <<'PY' || die \
+        "隔离驱动暂存区包含无法安全重定位或逃逸目录的软链接。" \
+        "The isolated driver staging area contains a symlink that escapes the staging root or cannot be relocated safely."
+import errno, os, sys
+
+staging = os.path.realpath(sys.argv[1])
+
+def fail(msg):
+    raise SystemExit(msg)
+
+def resolve_in_root(target_path, allow_abs=False, max_links=40):
+    rel = os.path.relpath(target_path, staging)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        fail(f"symlink path escapes staging: {target_path}")
+    parts = [] if rel == "." else [p for p in rel.split(os.sep) if p and p != "."]
+    cur = staging
+    links_followed = 0
+    while parts:
+        part = parts.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if cur == staging:
+                fail(f"symlink escapes staging: {target_path}")
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.join(cur, part)
+        if os.path.islink(nxt):
+            links_followed += 1
+            if links_followed > max_links:
+                fail(f"symlink loop or excessive depth: {target_path}")
+            raw = os.readlink(nxt)
+            if not raw or "\x00" in raw:
+                fail(f"unsafe symlink: {nxt}")
+            if os.path.isabs(raw):
+                if not allow_abs:
+                    fail(f"unrelocated absolute symlink: {nxt} -> {raw}")
+                if ".." in raw.split("/") or raw == "/":
+                    fail(f"unsafe absolute symlink: {nxt} -> {raw}")
+                cur = staging
+                new_parts = [p for p in raw.lstrip("/").split("/") if p and p != "."]
+                parts = new_parts + parts
+            else:
+                new_parts = [p for p in raw.split("/") if p and p != "."]
+                parts = new_parts + parts
+        else:
+            cur = nxt
+    if cur != staging and not cur.startswith(staging + os.sep):
+        fail(f"resolved symlink escapes staging: {target_path} -> {cur}")
+    return cur
+
+for dirpath, dirnames, filenames in os.walk(staging, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        path = os.path.join(dirpath, name)
+        if not os.path.islink(path):
+            continue
+        raw = os.readlink(path)
+        if not raw or "\x00" in raw:
+            fail(f"unsafe symlink: {path}")
+        if os.path.isabs(raw):
+            if ".." in raw.split("/") or raw == "/":
+                fail(f"unsafe absolute symlink: {path} -> {raw}")
+            resolve_in_root(path, allow_abs=True)
+            mapped = os.path.normpath(os.path.join(staging, raw.lstrip("/")))
+            if mapped != staging and not mapped.startswith(staging + os.sep):
+                fail(f"absolute symlink escapes payload: {path} -> {raw}")
+            if not os.path.exists(mapped) and not os.path.islink(mapped):
+                fail(f"absolute symlink target missing in payload: {path} -> {raw}")
+            new_target = os.path.relpath(mapped, os.path.dirname(path))
+            os.unlink(path)
+            os.symlink(new_target, path)
+        else:
+            resolved = os.path.normpath(os.path.join(os.path.dirname(path), raw))
+            if resolved != staging and not resolved.startswith(staging + os.sep):
+                fail(f"relative symlink escapes payload: {path} -> {raw}")
+
+for dirpath, dirnames, filenames in os.walk(staging, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        path = os.path.join(dirpath, name)
+        if not os.path.islink(path):
+            continue
+        resolve_in_root(path, allow_abs=False)
+        try:
+            os.stat(path)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                fail(f"symlink loop or excessive depth: {path}")
+        real = os.path.realpath(path)
+        if real != staging and not real.startswith(staging + os.sep):
+            fail(f"symlink realpath escapes staging: {path} -> {real}")
+PY
+}
+
+isolated_audit_staging_elf() {
+    local staging="$1"
+    local root
+    root="$(system_root)"
+    python3 - "$staging" "$root" "$2" <<'PY'
+import os, re, struct, sys
+
+staging = os.path.realpath(sys.argv[1])
+root = sys.argv[2].rstrip("/")
+errors = []
+needed = {}
+sonames = set()
+# The Alhkxsj GL deb leaves these aliases to ldconfig. Never run it on the host.
+mesa_abis = ("libEGL_mesa.so.0", "libGLX_mesa.so.0", "libgbm.so.1")
+links = {}
+exposed_dirs = (
+    "usr/lib/aarch64-linux-gnu", "usr/lib64", "usr/lib",
+    "lib/aarch64-linux-gnu", "lib64", "lib",
+)
+forbidden = re.compile(
+    r"^(?:libc|libm|libdl|libpthread|librt|libutil|libresolv|libstdc\+\+|libgcc_s)\.so"
+    r"|^libLLVM(?:-[0-9]+)?\.so"
+    r"|^libclang(?:-cpp)?\.so"
+    r"|^libicu|^libxml2"
+    r"|^libz\.so|^libzstd|^liblzma|^libbz2"
+    r"|^libcrypto|^libssl|^libcurl|^libexpat|^libffi"
+    r"|^libwayland|^libdrm|^libpciaccess|^libsystemd|^libudev|^libdbus"
+    r"|^libX11|^libxcb|^libxkbcommon|^libpng|^libjpeg|^libfreetype"
+    r"|^libglib|^libgobject|^libgio|^libreadline|^libncurses|^libtinfo|^libpcre"
+    r"|^ld-linux"
+    r"|^libvulkan\.so"
+    r"|^libEGL\.so"
+    r"|^libGL\.so"
+    r"|^libGLX\.so"
+    r"|^libGLESv2\.so"
+)
+allowed_exposed = re.compile(
+    r"^(?:lib(?:EGL_mesa|GLX_mesa|GLESv1_CM_mesa|GLESv2_mesa|OpenGL_mesa|gbm|gallium|"
+    r"vulkan_|tva_|panfrost|panvk|mali|kbase|freedreno|kgsl|turnip))"
+    r".*\.so(?:\.[0-9A-Za-z+_-]+)*$"
+    r"|^(?:[A-Za-z0-9_.+-]+_dri|[A-Za-z0-9_.+-]+_drv_video)\.so(?:\.[0-9A-Za-z+_-]+)*$"
+)
+
+def is_shared_name(name):
+    return name.endswith(".so") or ".so." in name
+
+def is_exposed_rel(rel):
+    for base in exposed_dirs:
+        prefix = base + "/"
+        if rel.startswith(prefix) and "/" not in rel[len(prefix):]:
+            return True
+    return False
+
+def parse_dynamic(data):
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        return None
+    if data[4] != 2 or data[5] != 1:
+        errors.append("ELF is not 64-bit little-endian")
+        return None
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type != 3 or e_machine != 0xB7:
+        errors.append("ELF is not ET_DYN AArch64")
+        return None
+    e_shoff, = struct.unpack_from("<Q", data, 40)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shoff + e_shentsize * e_shnum > len(data):
+        return None
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    for sh in sections:
+        sh_type, sh_offset, sh_size, sh_link, sh_entsize = sh[1], sh[4], sh[5], sh[6], sh[9]
+        if sh_type != 6 or sh_link >= len(sections) or sh_entsize < 16:  # SHT_DYNAMIC
+            continue
+        if sh_offset + sh_size > len(data):
+            continue
+        st = sections[sh_link]
+        if st[1] != 3 or st[4] + st[5] > len(data):
+            continue
+        strtab = data[st[4]:st[4] + st[5]]
+        needed_names = []
+        rpaths = []
+        soname = ""
+        for off in range(sh_offset, sh_offset + sh_size - 15, sh_entsize):
+            tag, val = struct.unpack_from("<qQ", data, off)
+            if tag == 0:
+                break
+            if tag in (1, 14, 15, 29):
+                if val >= len(strtab):
+                    errors.append("dynamic string offset out of range")
+                    continue
+                end = strtab.find(b"\x00", val)
+                raw = strtab[val:end if end != -1 else len(strtab)]
+                text = raw.decode("utf-8", "replace")
+                if tag == 1:
+                    needed_names.append(text)
+                elif tag == 14:
+                    soname = text
+                else:
+                    rpaths.append(text)
+        return needed_names, rpaths, soname
+    return None
+
+for dirpath, dirnames, filenames in os.walk(staging, followlinks=False):
+    for name in list(dirnames) + list(filenames):
+        if not is_shared_name(name):
+            continue
+        path = os.path.join(dirpath, name)
+        rel = os.path.relpath(path, staging)
+        if os.path.islink(path):
+            if forbidden.search(name):
+                errors.append(f"forbidden shared library alias cannot be exposed: {rel}")
+            if is_exposed_rel(rel) and not allowed_exposed.search(name):
+                errors.append(
+                    f"library alias is not a required isolated graphics library on LD_LIBRARY_PATH: {rel}"
+                )
+            try:
+                real = os.path.realpath(path)
+            except OSError:
+                real = ""
+            if not real or (real != staging and not real.startswith(staging + os.sep)):
+                errors.append(f"library symlink escapes payload: {rel}")
+            else:
+                target_name = os.path.basename(real)
+                if forbidden.search(target_name):
+                    errors.append(f"forbidden shared library symlink target: {rel} -> {target_name}")
+                if is_exposed_rel(rel) and not allowed_exposed.search(target_name):
+                    errors.append(
+                        f"library symlink target is not a required isolated graphics library: {rel} -> {target_name}"
+                    )
+            continue
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = open(path, "rb").read()
+        except OSError as exc:
+            errors.append(f"cannot read {rel}: {exc}")
+            continue
+        if data[:4] != b"\x7fELF":
+            if forbidden.search(name):
+                errors.append(f"forbidden shared library cannot be placed on isolated LD_LIBRARY_PATH: {rel}")
+            elif is_exposed_rel(rel):
+                errors.append(f"non-ELF shared library cannot be placed on isolated LD_LIBRARY_PATH: {rel}")
+            continue
+        if forbidden.search(name):
+            errors.append(f"forbidden shared library cannot be placed on isolated LD_LIBRARY_PATH: {rel}")
+        if is_exposed_rel(rel) and not allowed_exposed.search(name):
+            errors.append(
+                f"library is not a required isolated graphics library on LD_LIBRARY_PATH: {rel}"
+            )
+        parsed = parse_dynamic(data)
+        if sys.argv[3] == "mali-alhkxsj" and is_exposed_rel(rel):
+            for abi in mesa_abis:
+                if not re.fullmatch(re.escape(abi) + r"(?:\.[0-9]+)+", name):
+                    continue
+                if not parsed or parsed[2] != abi:
+                    errors.append(f"missing or mismatched DT_SONAME for {rel}, expected {abi}")
+                elif abi in links:
+                    errors.append(f"ambiguous providers for {abi}: {links[abi]} and {rel}")
+                else:
+                    links[abi] = path
+        if parsed is None:
+            continue
+        names, rpaths, soname = parsed
+        for needed_name in names:
+            if "/" in needed_name or needed_name in ("", ".", ".."):
+                errors.append(f"invalid DT_NEEDED entry in {rel}: {needed_name}")
+            else:
+                needed.setdefault(needed_name, rel)
+        if soname:
+            if "/" in soname or "\n" in soname or "\r" in soname or len(soname) > 255:
+                errors.append(f"invalid SONAME in {rel}: {soname}")
+            if forbidden.search(soname):
+                errors.append(f"forbidden SONAME in {rel}: {soname}")
+            elif is_exposed_rel(rel) and not allowed_exposed.search(soname):
+                errors.append(f"SONAME is not a required isolated graphics library: {rel} ({soname})")
+            sonames.add(soname)
+        for value in rpaths:
+            for entry in value.split(":"):
+                if not entry:
+                    continue
+                if not (entry.startswith("$ORIGIN") or entry.startswith("${ORIGIN}")):
+                    errors.append(
+                        f"unsafe RPATH/RUNPATH in {rel}: {entry!r} (only $ORIGIN-relative entries are allowed)"
+                    )
+
+for abi, target in links.items():
+    alias = os.path.join(os.path.dirname(target), abi)
+    if os.path.lexists(alias):
+        if not os.path.islink(alias) or os.path.realpath(alias) != target:
+            errors.append(f"conflicting SONAME alias: {alias}")
+    elif not errors:
+        os.symlink(os.path.basename(target), alias)
+
+staged_names = set(sonames)
+for dirpath, dirnames, filenames in os.walk(staging, followlinks=False):
+    for name in filenames:
+        p = os.path.join(dirpath, name)
+        staged_names.add(name)
+        try:
+            staged_names.add(os.path.basename(os.path.realpath(p)))
+        except OSError:
+            pass
+
+system_dirs = [
+    f"{root}/lib/aarch64-linux-gnu",
+    f"{root}/usr/lib/aarch64-linux-gnu",
+    f"{root}/lib64",
+    f"{root}/usr/lib64",
+    f"{root}/lib",
+    f"{root}/usr/lib",
+]
+missing = []
+for name in sorted(needed):
+    if name in staged_names:
+        continue
+    if any(os.path.exists(os.path.join(d, name)) or os.path.islink(os.path.join(d, name)) for d in system_dirs):
+        continue
+    missing.append(name)
+
+for err in errors:
+    print("ERROR\t" + err)
+for name in missing:
+    print("MISSING\t" + name)
+sys.exit(1 if errors else 0)
+PY
+}
+
+rewrite_isolated_egl_vendor_json() {
+    local staging="$1" final_prefix="$2" provider="$3" renderers="$4"
+    python3 - "$staging" "$final_prefix" "$provider" "$renderers" <<'PY' || die \
+        "无法解析或重写隔离驱动的 EGL vendor JSON。" \
+        "Failed to resolve or rewrite the isolated driver EGL vendor JSON."
+import json, pathlib, re, sys
+staging = pathlib.Path(sys.argv[1]).resolve()
+final_prefix = pathlib.Path(sys.argv[2])
+provider, renderers = sys.argv[3:5]
+lib_dirs = [staging / rel for rel in (
+    "usr/lib/aarch64-linux-gnu", "usr/lib64", "usr/lib",
+    "lib/aarch64-linux-gnu", "lib64", "lib",
+)]
+vendors = [staging / base / "glvnd/egl_vendor.d" for base in ("usr/share", "share", "etc")]
+for directory in vendors:
+    if directory.resolve() != directory:
+        raise SystemExit(f"symlink in EGL vendor directory: {directory}")
+paths = [path for directory in vendors for path in directory.glob("*.json")]
+# Only synthesize a missing GLVND record. Invalid existing records must fail.
+if not paths and renderers != "none":
+    if provider != "mali-alhkxsj":
+        raise SystemExit("missing EGL vendor JSON for OpenGL driver")
+    vendors[0].mkdir(parents=True, exist_ok=True)
+    paths.append(vendors[0] / "50_mesa.json")
+    with paths[0].open("x", encoding="utf-8") as out:
+        json.dump({"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_mesa.so.0"}}, out)
+
+for path in paths:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"invalid EGL vendor file: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data["ICD"]["library_path"]
+        if not isinstance(raw, str) or not raw or data.get("file_format_version") != "1.0.0":
+            raise ValueError("invalid library_path or file_format_version")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"invalid EGL vendor manifest {path}: {exc}")
+    if raw.startswith("/"):
+        target = staging / raw.lstrip("/")
+    elif "/" in raw:
+        target = path.parent / raw
+    else:
+        target = next((d / raw for d in lib_dirs if (d / raw).is_file()), None)
+    if target is None or not target.is_file():
+        raise SystemExit(f"EGL vendor library_path not found in payload: {raw}")
+    resolved = target.resolve(strict=True)
+    if resolved.parent not in lib_dirs or not re.fullmatch(r"libEGL_mesa\.so\.0(?:\.[0-9]+)*", resolved.name):
+        raise SystemExit(f"invalid isolated Mesa EGL library: {raw}")
+    data["ICD"]["library_path"] = str(final_prefix / resolved.relative_to(staging))
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+handle_isolated_elf_audit() {
+    local staging="$1" provider="$2" output rc=0
+    local -a missing=()
+    local kind value
+    output="$(isolated_audit_staging_elf "$staging" "$provider")" || rc=$?
+    while IFS=$'\t' read -r kind value; do
+        [[ -n "$kind" ]] || continue
+        case "$kind" in
+            ERROR)
+                die "隔离驱动 ELF 校验失败：${value}" "Isolated driver ELF validation failed: ${value}"
+                ;;
+            MISSING)
+                missing+=("$value")
+                ;;
+        esac
+    done <<< "$output"
+    if (( rc != 0 )); then
+        die "隔离驱动 ELF 校验未通过。" "Isolated driver ELF validation failed."
+    fi
+    ((${#missing[@]} > 0)) || return 0
+
+    local missing_text="${missing[*]}"
+    if [[ "$provider" != adreno ]]; then
+        printf '[install-mesa] %s\n' "$(msg \
+            "警告：Mali 驱动存在未在系统库目录中发现的 DT_NEEDED 依赖：${missing_text}" \
+            "Warning: Mali driver has DT_NEEDED dependencies not found in system library directories: ${missing_text}")" >&2
+        return 0
+    fi
+
+    # Isolated Adreno installs may auto-install only non-Mesa runtime
+    # dependencies on a real root system, matching the legacy installer's
+    # dependency completion while never touching distribution Mesa packages.
+    if (( EUID == 0 )) && [[ -z "$(system_root)" ]] && [[ -n "${PACKAGE_MANAGER:-}" ]]; then
+        case "$PACKAGE_MANAGER" in
+            apt)
+                install_missing_libraries_apt "${missing[@]}" || die \
+                    "无法通过 APT 自动补全隔离 Adreno 驱动依赖：${missing_text}" \
+                    "Failed to install isolated Adreno runtime dependencies via APT: ${missing_text}"
+                ;;
+            dnf)
+                install_missing_libraries_dnf "${missing[@]}" || die \
+                    "无法通过 DNF 自动补全隔离 Adreno 驱动依赖：${missing_text}" \
+                    "Failed to install isolated Adreno runtime dependencies via DNF: ${missing_text}"
+                ;;
+            pacman)
+                install_missing_libraries_pacman "${missing[@]}" || die \
+                    "无法通过 Pacman 自动补全隔离 Adreno 驱动依赖：${missing_text}" \
+                    "Failed to install isolated Adreno runtime dependencies via Pacman: ${missing_text}"
+                ;;
+            *)
+                die "隔离 Adreno 驱动缺少运行时依赖：${missing_text}" \
+                    "Isolated Adreno driver is missing runtime dependencies: ${missing_text}"
+                ;;
+        esac
+        rc=0
+        output="$(isolated_audit_staging_elf "$staging" "$provider")" || rc=$?
+        while IFS=$'\t' read -r kind value; do
+            [[ -n "$kind" ]] || continue
+            if [[ "$kind" == ERROR || "$kind" == MISSING ]]; then
+                die "隔离 Adreno 驱动依赖补全后仍不完整：${value}" \
+                    "Isolated Adreno driver dependencies remain incomplete after installation: ${value}"
+            fi
+        done <<< "$output"
+        (( rc == 0 )) || die "隔离 Adreno 驱动依赖校验失败。" "Isolated Adreno dependency validation failed."
+        return 0
+    fi
+
+    die "隔离 Adreno 驱动缺少运行时依赖：${missing_text}" \
+        "Isolated Adreno driver is missing runtime dependencies: ${missing_text}"
+}
+
+mali_rewrite_icd_and_validate() {
+    local staging="$1" final_prefix="$2" provider="$3"
+    local icd_rel="" icd_staged="" icd_lib_rel="" icd_lib_staged=""
+    local candidate lib_dirs_rel="" dri_dirs_rel="" egl_vendor_rel="" gbm_rel=""
+    local -a icd_candidates=()
+
+    isolated_relocate_staging_symlinks "$staging"
+
+    while IFS= read -r -d '' candidate; do
+        icd_candidates+=("${candidate#"$staging/"}")
+    done < <(find "$staging" -type f -path '*/vulkan/icd.d/*.json' -print0 | LC_ALL=C sort -z)
+
+    if ((${#icd_candidates[@]} == 0)); then
+        die "隔离驱动包中缺少 Vulkan ICD JSON 清单。" "Isolated driver package lacks a Vulkan ICD JSON manifest."
+    fi
+
+    # Strictly choose provider-appropriate ICD JSON (no blind fallback!)
+    for candidate in "${icd_candidates[@]}"; do
+        local cand_base="${candidate##*/}"
+        cand_base="${cand_base,,}"
+        case "$provider:$cand_base" in
+            mali-alhkxsj:*kbase*.json) icd_rel="$candidate"; break ;;
+            mali-lfdevs:panfrost_icd*.json|mali-lfdevs:panvk_icd*.json)
+                [[ "$cand_base" != *kbase* ]] || continue
+                icd_rel="$candidate"; break ;;
+            adreno:freedreno_icd*.json|adreno:*turnip*.json)
+                icd_rel="$candidate"; break ;;
+        esac
+    done
+    if [[ -z "$icd_rel" ]]; then
+        die "隔离驱动包中未找到与提供方 '${provider}' 匹配的 Vulkan ICD JSON（发现：${icd_candidates[*]}）。" \
+            "Isolated driver package contains no Vulkan ICD JSON matching provider '${provider}' (found: ${icd_candidates[*]})."
+    fi
+    icd_staged="$staging/$icd_rel"
+
+    # Discover isolated directories inside staging
+    local rel_dir
+    local -a lib_list=() dri_list=() staged_dri_dirs=() egl_list=() gbm_list=()
+    for rel_dir in usr/lib/aarch64-linux-gnu usr/lib64 usr/lib lib/aarch64-linux-gnu lib64 lib; do
+        if [[ -d "$staging/$rel_dir" ]]; then
+            if find "$staging/$rel_dir" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -print -quit | grep -q .; then
+                lib_list+=("$final_prefix/$rel_dir")
+            fi
+            if [[ -d "$staging/$rel_dir/dri" ]]; then
+                if find "$staging/$rel_dir/dri" -maxdepth 1 \( -type f -o -type l \) \( -name '*.so' -o -name '*.so.*' \) -print -quit | grep -q .; then
+                    dri_list+=("$final_prefix/$rel_dir/dri")
+                    staged_dri_dirs+=("$staging/$rel_dir/dri")
+                fi
+            fi
+            if [[ -d "$staging/$rel_dir/gbm" ]]; then
+                gbm_list+=("$final_prefix/$rel_dir/gbm")
+            fi
+        fi
+    done
+    # Resolve & rewrite ICD library_path to absolute path inside final_prefix
+    icd_lib_rel="$(python3 - "$staging" "$icd_staged" "$final_prefix" <<'PY'
+import json, os, pathlib, sys
+staging = pathlib.Path(sys.argv[1]).resolve()
+icd_path = pathlib.Path(sys.argv[2]).resolve()
+final_prefix = sys.argv[3].rstrip("/")
+data = json.loads(icd_path.read_text(encoding="utf-8"))
+icd = data["ICD"]
+raw_lib = icd["library_path"]
+target = None
+if raw_lib.startswith("/"):
+    cand = staging / raw_lib.lstrip("/")
+    if cand.exists():
+        target = cand
+elif "/" in raw_lib:
+    cand = (icd_path.parent / raw_lib).resolve()
+    if cand.exists() and staging in cand.parents:
+        target = cand
+else:
+    for rel in ("usr/lib/aarch64-linux-gnu", "usr/lib64", "usr/lib", "lib/aarch64-linux-gnu", "lib64", "lib"):
+        cand = staging / rel / raw_lib
+        if cand.exists():
+            target = cand
+            break
+    if target is None:
+        matches = list(staging.rglob(raw_lib))
+        if matches:
+            target = matches[0]
+if target is None or not target.exists():
+    raise SystemExit(f"ICD library_path not found in payload: {raw_lib}")
+rel_target = target.resolve().relative_to(staging).as_posix()
+icd["library_path"] = f"{final_prefix}/{rel_target}"
+icd_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+print(rel_target)
+PY
+)" || die "无法解析或重写 Mali Vulkan ICD library_path。" "Failed to resolve or rewrite Mali Vulkan ICD library_path."
+
+    icd_lib_staged="$staging/$icd_lib_rel"
+    [[ -f "$icd_lib_staged" ]] || die "ICD 库文件不存在：$icd_lib_staged" "ICD library missing: $icd_lib_staged"
+
+    # Resolve symlink target if ICD library_path is a symlink
+    local staging_real resolved_icd_lib="$icd_lib_staged"
+    staging_real="$(readlink -f -- "$staging" 2>/dev/null || printf '%s' "$staging")"
+    if [[ -L "$resolved_icd_lib" ]]; then
+        resolved_icd_lib="$(readlink -f -- "$resolved_icd_lib")" || die "无效的 ICD 库符号链接。" "Invalid ICD library symlink."
+        case "$resolved_icd_lib" in
+            "$staging_real"/*) ;;
+            *) die "ICD 库符号链接逃逸隔离目录。" "ICD library symlink escapes isolated prefix." ;;
+        esac
+    fi
+
+    # ALWAYS enforce real ELF64 AArch64 + real exported vk_icdGetInstanceProcAddr symbol check!
+    validate_elf64_aarch64_file "$resolved_icd_lib" || die \
+        "Mali Vulkan ICD 库不是有效的 ELF64 AArch64 共享对象：$icd_lib_rel" \
+        "Mali Vulkan ICD library is not a valid ELF64 AArch64 shared object: $icd_lib_rel"
+
+    if ! validate_elf_exports_vk_icd "$resolved_icd_lib"; then
+        die "Mali Vulkan ICD 库未导出 vk_icdGetInstanceProcAddr 函数符号：$icd_lib_rel" \
+            "Mali Vulkan ICD library does not export vk_icdGetInstanceProcAddr function symbol: $icd_lib_rel"
+    fi
+
+    # Enforce strict ICD <-> provider classification (aligned with Anland gpu-profile.sh)
+    if ! gpu_validate_icd_for_provider "$provider" "$icd_staged" "$icd_lib_staged" || \
+       ! gpu_validate_icd_for_provider "$provider" "$icd_staged" "$resolved_icd_lib"; then
+        local icd_cls
+        icd_cls="$(gpu_classify_icd "$icd_staged" "$resolved_icd_lib")"
+        die "Mali 提供方与 ICD 不匹配：provider='${provider}' 不能使用 '${icd_rel}' / '${icd_lib_rel}'（分类为 '${icd_cls}'）。" \
+            "Mali provider/ICD mismatch: provider '${provider}' cannot use '${icd_rel}' / '${icd_lib_rel}' (classified as '${icd_cls}')."
+    fi
+
+    # Verify all regular .so files in staging are ELF64 AArch64
+    local so_file
+    while IFS= read -r -d '' so_file; do
+        validate_elf64_aarch64_file "$so_file" || die \
+            "发现非 ELF64 AArch64 的共享库：${so_file#"$staging/"}" \
+            "Found non-ELF64 AArch64 shared object: ${so_file#"$staging/"}"
+    done < <(find "$staging" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+
+    local has_zink=false has_panfrost=false has_kgsl=false renderers="none" caps="vulkan"
+    if ((${#staged_dri_dirs[@]} > 0)); then
+        mali_stage_has_dri_so "$staging" 'zink_dri.so' "${staged_dri_dirs[@]}" && has_zink=true
+        mali_stage_has_dri_so "$staging" 'panfrost_dri.so' "${staged_dri_dirs[@]}" && has_panfrost=true
+        mali_stage_has_dri_so "$staging" 'kgsl_dri.so' "${staged_dri_dirs[@]}" && has_kgsl=true
+    fi
+    if [[ "$provider" == adreno ]]; then
+        local -a adreno_renderers=() adreno_caps=(kgsl turnip)
+        [[ "$has_kgsl" == true ]] || adreno_caps=(turnip)
+        [[ "$has_kgsl" == true ]] && adreno_renderers+=(kgsl)
+        [[ "$has_zink" == true ]] && adreno_renderers+=(zink)
+        [[ "$has_zink" == true ]] && adreno_caps+=(zink)
+        if ((${#adreno_renderers[@]} > 0)); then
+            renderers="$(IFS=,; printf '%s' "${adreno_renderers[*]}")"
+        else
+            renderers="none"
+        fi
+        caps="$(IFS=,; printf '%s' "${adreno_caps[*]}")"
+        if [[ "$has_kgsl" == false && "$has_zink" == false ]]; then
+            printf '[install-mesa] %s\n' "$(msg \
+                '警告：Adreno 包仅包含 Vulkan ICD（缺少 kgsl_dri.so / zink_dri.so），已禁用 OpenGL GBM 渲染器。' \
+                'Warning: Adreno package contains Vulkan ICD only (missing kgsl_dri.so / zink_dri.so); OpenGL GBM renderers disabled.')" >&2
+        fi
+    elif [[ "$has_zink" == true && "$has_panfrost" == true ]]; then
+        renderers="zink,panfrost"
+        caps="vulkan,zink,panfrost"
+    elif [[ "$has_zink" == true ]]; then
+        renderers="zink"
+        caps="vulkan,zink"
+    elif [[ "$has_panfrost" == true ]]; then
+        renderers="panfrost"
+        caps="vulkan,panfrost"
+    else
+        printf '[install-mesa] %s\n' "$(msg \
+            '警告：Mali 包仅包含 Vulkan ICD（缺少 zink_dri.so / panfrost_dri.so），已禁用 OpenGL Zink/Panfrost 渲染器。' \
+            'Warning: Mali package contains Vulkan ICD only (missing zink_dri.so / panfrost_dri.so); OpenGL Zink/Panfrost renderers disabled.')" >&2
+    fi
+
+    if ((${#lib_list[@]} > 0)); then
+        printf -v lib_dirs_rel '%s:' "${lib_list[@]}"
+        lib_dirs_rel="${lib_dirs_rel%:}"
+    else
+        lib_dirs_rel="$final_prefix/${icd_lib_rel%/*}"
+    fi
+    if ((${#dri_list[@]} > 0)); then
+        printf -v dri_dirs_rel '%s:' "${dri_list[@]}"
+        dri_dirs_rel="${dri_dirs_rel%:}"
+    fi
+    handle_isolated_elf_audit "$staging" "$provider"
+    rewrite_isolated_egl_vendor_json "$staging" "$final_prefix" "$provider" "$renderers"
+    for rel_dir in usr/share/glvnd/egl_vendor.d share/glvnd/egl_vendor.d etc/glvnd/egl_vendor.d; do
+        if compgen -G "$staging/$rel_dir/*.json" >/dev/null; then
+            egl_list+=("$final_prefix/$rel_dir")
+        fi
+    done
+    if ((${#egl_list[@]} > 0)); then
+        printf -v egl_vendor_rel '%s:' "${egl_list[@]}"
+        egl_vendor_rel="${egl_vendor_rel%:}"
+    fi
+    if ((${#gbm_list[@]} > 0)); then
+        printf -v gbm_rel '%s:' "${gbm_list[@]}"
+        gbm_rel="${gbm_rel%:}"
+    fi
+
+    local drirc_rel=""
+    for rel_dir in usr/share/drirc.d share/drirc.d etc/drirc.d; do
+        if [[ -d "$staging/$rel_dir" ]]; then
+            drirc_rel="$final_prefix/$rel_dir"
+            break
+        fi
+    done
+
+    MALI_RESOLVED_ICD="$final_prefix/$icd_rel"
+    MALI_RESOLVED_ICD_LIB="$final_prefix/$icd_lib_rel"
+    MALI_RESOLVED_LIB_DIRS="$lib_dirs_rel"
+    MALI_RESOLVED_DRI_DIRS="$dri_dirs_rel"
+    MALI_RESOLVED_EGL_VENDOR="$egl_vendor_rel"
+    MALI_RESOLVED_GBM_PATH="$gbm_rel"
+    MALI_RESOLVED_DRIRC="$drirc_rel"
+    MALI_RESOLVED_RENDERERS="$renderers"
+    MALI_RESOLVED_CAPS="$caps"
+}
+
+mali_online_fetch() {
+    local provider="$1" work_dir="$2"
+    local manifest_url="$GITHUB_RELEASE_URL/$RELEASE_REPOSITORY/releases/download/$MALI_DISTRIBUTION_TAG/$MALI_DISTRIBUTION_MANIFEST_NAME"
+    if [[ "$DOWNLOAD_SOURCE" == 2 ]]; then
+        manifest_url="$GH_PROXY_RELEASE_URL/$RELEASE_REPOSITORY/releases/download/$MALI_DISTRIBUTION_TAG/$MALI_DISTRIBUTION_MANIFEST_NAME"
+    elif [[ "$DOWNLOAD_SOURCE" == 3 ]]; then
+        manifest_url="$CNB_RELEASE_URL/$CNB_RELEASE_REPOSITORY/-/releases/download/$MALI_DISTRIBUTION_TAG/$MALI_DISTRIBUTION_MANIFEST_NAME"
+    fi
+    local mf="$work_dir/$MALI_DISTRIBUTION_MANIFEST_NAME"
+    download_file "$manifest_url" "$mf" true || die \
+        "无法下载 Mali Kbase 分发清单：$manifest_url" \
+        "Failed to download Mali Kbase distribution manifest: $manifest_url"
+
+    if [[ "$DOWNLOAD_SOURCE" == 2 ]]; then
+        local auth_url="$GITHUB_RELEASE_URL/$RELEASE_REPOSITORY/releases/download/$MALI_DISTRIBUTION_TAG/$MALI_DISTRIBUTION_MANIFEST_NAME"
+        local auth_mf="$work_dir/${MALI_DISTRIBUTION_MANIFEST_NAME}.github"
+        download_file "$auth_url" "$auth_mf" true || die \
+            "无法从 GitHub 下载 Mali 权威分发清单。" \
+            "Could not download the authoritative Mali distribution manifest from GitHub."
+        cmp -s -- "$auth_mf" "$mf" || die \
+            "代理源的 Mali 分发清单与 GitHub 不一致。" \
+            "The proxy Mali distribution manifest differs from GitHub."
+    fi
+
+    local parsed_rows
+    parsed_rows="$(awk -F '\t' -v expected_tag="$MALI_DISTRIBUTION_TAG" '
+        { sub(/\r$/, "") }
+        !in_rows && $0 ~ /^release_tag=/ {
+            tag_count += 1
+            if ($0 != "release_tag=" expected_tag && $0 != "release_tag=mesa-mali-kbase") {
+                invalid = 1
+            }
+            next
+        }
+        $0 == "sha256\tsize\tasset\tprovider\tversion\tsource_repo\tsource_ref\tdistro\tarch" ||
+        $0 == "sha256\tsize\tasset\tprovider\tversion\tsource_repo\tsource_ref\tdistro\tarch\tdepends" {
+            header_count += 1
+            in_rows = 1
+            next
+        }
+        in_rows && NF >= 9 { print }
+        END {
+            if (invalid || tag_count > 1 || header_count != 1) {
+                exit 1
+            }
+        }
+    ' "$mf")" || die \
+        "Mali 分发清单格式或 release_tag 无效。" \
+        "Invalid Mali distribution manifest format or release_tag."
+
+    local matched_assets=()
+    local sha size asset prov ver repo ref distro arch depends
+    if [[ -n "$parsed_rows" ]]; then
+        while IFS=$'\t' read -r sha size asset prov ver repo ref distro arch depends; do
+            [[ "$prov" == "$provider" ]] || continue
+            matched_assets+=("$sha"$'\t'"$size"$'\t'"$asset"$'\t'"$ver"$'\t'"$repo"$'\t'"$ref"$'\t'"$distro"$'\t'"$arch"$'\t'"$depends")
+        done <<< "$parsed_rows"
+    fi
+
+    ((${#matched_assets[@]} > 0)) || die \
+        "Mali 分发清单中没有 $provider 的可用资产。" \
+        "No available assets for $provider in Mali distribution manifest."
+
+    local row dl_url dest actual_size
+    for row in "${matched_assets[@]}"; do
+        IFS=$'\t' read -r sha size asset ver repo ref distro arch depends <<< "$row"
+        [[ -n "$MALI_DRIVER_VERSION" ]] || MALI_DRIVER_VERSION="$ver"
+        [[ -n "$MALI_SOURCE_REPO" ]] || MALI_SOURCE_REPO="$repo"
+        [[ -n "$MALI_SOURCE_REF" ]] || MALI_SOURCE_REF="$ref"
+        [[ -n "$MALI_DISTRO" ]] || MALI_DISTRO="$distro"
+        [[ -n "$MALI_ARCH" ]] || MALI_ARCH="$arch"
+        dl_url="$(release_asset_url_for_source "$DOWNLOAD_SOURCE" "$asset")"
+        dl_url="${dl_url/"/$DISTRIBUTION_TAG/"/"/$MALI_DISTRIBUTION_TAG/"}"
+        dest="$work_dir/$asset"
+        download_file "$dl_url" "$dest" || die "下载 Mali 资产失败：$asset" "Failed to download Mali asset: $asset"
+        actual_size="$(stat -c '%s' "$dest")" || die "无法读取 Mali 资产大小：$asset" "Unable to read Mali asset size: $asset"
+        [[ "$actual_size" == "$size" ]] || die "Mali 资产大小与清单不一致：$asset" "Mali asset size mismatch: $asset"
+        validate_sha256_file "$dest" "$sha" || die "Mali 资产 SHA-256 校验失败：$asset" "Mali asset SHA-256 mismatch: $asset"
+        case "$asset" in
+            *.deb) MALI_DEBS+=("$dest") ;;
+            *.tar.gz) MALI_ARCHIVE="$dest" ;;
+            *) die "未知的 Mali 资产类型：$asset" "Unknown Mali asset type: $asset" ;;
+        esac
+    done
+}
+
+mali_resolve_gpu_init_bin() {
+    local script_dir="${DS_OPERATION_SCRIPT_PATH%/*}"
+    if [[ -n "${DROIDSPACES_GPU_INIT_BIN:-}" && -x "$DROIDSPACES_GPU_INIT_BIN" ]]; then
+        printf '%s' "$DROIDSPACES_GPU_INIT_BIN"
+    elif [[ -x "$script_dir/droidspaces-gpu-init.sh" ]]; then
+        printf '%s' "$script_dir/droidspaces-gpu-init.sh"
+    elif [[ -x /usr/local/libexec/droidspaces/gpu-init ]]; then
+        printf '%s' /usr/local/libexec/droidspaces/gpu-init
+    else
+        return 1
+    fi
+}
+
+adreno_prepare_isolated_payload() {
+    local work_dir="$1" archive_base
+    ADRENO_MEDIA_DOWNLOADED=false
+    if [[ -z "$MALI_ARCHIVE" && ${#MALI_DEBS[@]} -eq 0 ]]; then
+        [[ -n "${DOWNLOAD_SOURCE:-}" ]] || select_download_source
+        detect_target
+        check_architecture
+        require_commands
+        resolve_release_asset
+        if [[ "$CHOOSE_VERSION" == true ]]; then
+            choose_mesa_version
+        fi
+        resolve_expected_archive_sha256
+        DOWNLOAD_URL="$(download_url_for_source "$DOWNLOAD_SOURCE")" || die \
+            "无法构造所选下载源的地址。" "Could not build the selected download-source URL."
+        ARCHIVE_FILE="$work_dir/$ARCHIVE_NAME"
+        log "正在从 $(download_source_name "$DOWNLOAD_SOURCE") 下载 ${ARCHIVE_NAME}..." \
+            "Downloading ${ARCHIVE_NAME} from $(download_source_name "$DOWNLOAD_SOURCE")..."
+        download_file "$DOWNLOAD_URL" "$ARCHIVE_FILE" || die \
+            "Mesa 驱动下载失败。" "The Mesa driver download failed."
+        validate_archive_size "$ARCHIVE_FILE"
+        validate_release_asset_checksum "$ARCHIVE_FILE" || die \
+            "下载的 ${ARCHIVE_NAME} 未通过 SHA-256 校验。" \
+            "Downloaded ${ARCHIVE_NAME} failed SHA-256 verification."
+        validate_archive_paths "$ARCHIVE_FILE"
+        MALI_ARCHIVE="$ARCHIVE_FILE"
+        if [[ -z "$MALI_DRIVER_VERSION" ]]; then
+            MALI_DRIVER_VERSION="$(mesa_archive_version 2>/dev/null || true)"
+            [[ -n "$MALI_DRIVER_VERSION" ]] || die \
+                "无法从归档名称确定 Mesa 版本。" "Could not determine the Mesa version from the archive name."
+        fi
+        [[ -n "$MALI_SOURCE_REPO" ]] || MALI_SOURCE_REPO="https://github.com/lfdevs/mesa-for-android-container"
+        [[ -n "$MALI_SOURCE_REF" ]] || MALI_SOURCE_REF="$DISTRIBUTION_TAG"
+        [[ -n "$MALI_DISTRO" ]] || MALI_DISTRO="${DETECTED_DISTRO:-debian13}"
+        [[ -n "$MALI_ARCH" ]] || MALI_ARCH=arm64
+        if [[ "$INSTALL_SCOPE" != mesa ]]; then
+            resolve_media_decode_release
+            download_media_decode_driver
+            ADRENO_MEDIA_DOWNLOADED=true
+        fi
+    elif [[ "$INSTALL_SCOPE" != mesa ]]; then
+        printf '[install-mesa] %s\n' "$(msg \
+            '离线归档模式不包含媒体解码元数据，本次跳过媒体解码驱动；之后可使用 --media-only 更新。' \
+            'Offline archive mode has no media decode metadata; skipping the media decode driver for now. Update it later with --media-only.')" >&2
+    fi
+}
+
+adreno_maybe_detect_target() {
+    local prefix_root="${1:-}"
+    [[ "$MALI_PROVIDER" == adreno && -z "${PACKAGE_MANAGER:-}" && -z "$(system_root)" && "${prefix_root%/}" == "/opt/droidspaces/gpu" ]] || return 0
+    local detected_meta="" detected_pm="" detected_distro="" detected_target=""
+    local detected_media_dir="" detected_media_path=""
+    if detected_meta="$(
+        trap - EXIT
+        detect_target >/dev/null 2>&1 || exit 1
+        printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
+            "${PACKAGE_MANAGER:-}" \
+            "${DETECTED_DISTRO:-}" \
+            "${TARGET:-}" \
+            "${MEDIA_DRIVER_INSTALL_DIR:-}" \
+            "${MEDIA_DRIVER_INSTALL_PATH:-}"
+    )"; then
+        IFS=$'\x1f' read -r detected_pm detected_distro detected_target detected_media_dir detected_media_path <<< "$detected_meta"
+        PACKAGE_MANAGER="$detected_pm"
+        [[ -z "$detected_distro" ]] || DETECTED_DISTRO="$detected_distro"
+        [[ -z "$detected_target" ]] || TARGET="$detected_target"
+        [[ -z "$detected_media_dir" ]] || MEDIA_DRIVER_INSTALL_DIR="$detected_media_dir"
+        [[ -z "$detected_media_path" ]] || MEDIA_DRIVER_INSTALL_PATH="$detected_media_path"
+    else
+        PACKAGE_MANAGER=""
+    fi
+}
+
+install_mali_driver() {
+    require_gpu_common
+    validate_mali_provider_name "$MALI_PROVIDER"
+    if ! mali_can_write_directly; then
+        require_root "$@"
+    fi
+
+    local prefix_root manifest_dir provider_dir version
+    prefix_root="$(gpu_cfg_prefix_root)"
+    manifest_dir="$(gpu_cfg_manifest_dir)"
+    provider_dir="${prefix_root%/}/$MALI_PROVIDER"
+    local manifest_file="${manifest_dir%/}/${MALI_PROVIDER}.manifest"
+
+    WORK_DIR="$(mktemp -d -t install-mali.XXXXXXXX)" || die "无法创建临时目录。" "Unable to create temporary directory."
+
+    if [[ -z "$MALI_ARCHIVE" && ${#MALI_DEBS[@]} -eq 0 ]]; then
+        if [[ "$MALI_PROVIDER" == adreno ]]; then
+            adreno_prepare_isolated_payload "$WORK_DIR"
+        else
+            [[ -n "$DOWNLOAD_SOURCE" ]] || DOWNLOAD_SOURCE=1
+            mali_online_fetch "$MALI_PROVIDER" "$WORK_DIR"
+        fi
+    fi
+
+    adreno_maybe_detect_target "$prefix_root"
+
+    if [[ -n "$MALI_ARCHIVE" && ${#MALI_DEBS[@]} -gt 0 ]]; then
+        die "不能同时指定 --archive 和 --debs。" "Cannot specify both --archive and --debs."
+    fi
+
+    MALI_ORDERED_DEBS=()
+    MALI_SOURCE_SHA256=""
+    MALI_DEB_SOURCE_VERSION=""
+    if [[ -z "$MALI_ARCHIVE" && ${#MALI_DEBS[@]} -gt 0 ]]; then
+        local deb
+        for deb in "${MALI_DEBS[@]}"; do
+            validate_deb_arm64 "$deb"
+        done
+        if [[ "$MALI_PROVIDER" == mali-alhkxsj ]]; then
+            validate_alhkxsj_dual_debs "${MALI_DEBS[@]}"
+            MALI_DEBS=("${MALI_ORDERED_DEBS[@]}")
+            if [[ -n "$MALI_DRIVER_VERSION" && "$MALI_DRIVER_VERSION" != "$MALI_DEB_SOURCE_VERSION" ]]; then
+                die "指定的驱动版本（${MALI_DRIVER_VERSION}）与 mali-alhkxsj 双包版本（${MALI_DEB_SOURCE_VERSION}）不一致。" \
+                    "Requested driver version (${MALI_DRIVER_VERSION}) does not match mali-alhkxsj package version (${MALI_DEB_SOURCE_VERSION})."
+            fi
+        fi
+    fi
+
+    version="${MALI_DRIVER_VERSION:-}"
+    if [[ -z "$version" ]]; then
+        if [[ "$MALI_PROVIDER" == adreno ]]; then
+            archive_base="${MALI_ARCHIVE##*/}"
+            version="$(mesa_archive_version "$archive_base" 2>/dev/null || true)"
+            [[ -n "$version" ]] || die \
+                "Adreno 离线安装需要 --driver-version 或标准归档文件名。" \
+                "Adreno offline installation requires --driver-version or a standard archive name."
+        elif [[ -n "$MALI_DEB_SOURCE_VERSION" ]]; then
+            version="$MALI_DEB_SOURCE_VERSION"
+        else
+            version="$(isolated_provider_default_version "$MALI_PROVIDER")"
+        fi
+    fi
+    gpu_validate_version "$version" || die "无效的驱动版本号：$version" "Invalid driver version: $version"
+
+    local arch="${MALI_ARCH:-arm64}"
+    local distro="${MALI_DISTRO:-debian13}"
+    local default_source_repo="unknown" default_source_ref="unknown" default_distro="debian13"
+    if [[ "$MALI_PROVIDER" == adreno ]]; then
+        default_source_repo="https://github.com/lfdevs/mesa-for-android-container"
+        default_source_ref="$DISTRIBUTION_TAG"
+        default_distro="${DETECTED_DISTRO:-debian13}"
+    fi
+    local source_repo="${MALI_SOURCE_REPO:-$default_source_repo}"
+    local source_ref="${MALI_SOURCE_REF:-$default_source_ref}"
+    distro="${MALI_DISTRO:-$default_distro}"
+    local source_sha="local"
+
+    if [[ -n "$MALI_ARCHIVE" ]]; then
+        [[ -f "$MALI_ARCHIVE" && ! -L "$MALI_ARCHIVE" ]] || die "找不到归档：$MALI_ARCHIVE" "Archive not found: $MALI_ARCHIVE"
+        source_sha="$(sha256sum "$MALI_ARCHIVE" | awk '{print $1}')"
+    else
+        if [[ "$MALI_PROVIDER" == mali-alhkxsj && -n "$MALI_SOURCE_SHA256" ]]; then
+            source_sha="$MALI_SOURCE_SHA256"
+        else
+            source_sha="$(sha256sum "${MALI_DEBS[0]}" | awk '{print $1}')"
+        fi
+    fi
+
+    gpu_mkdir_traversable "$provider_dir" || die "无法创建 Mali 隔离目录。" "Failed to create Mali isolated directories."
+    gpu_mkdir_traversable "$manifest_dir" || die "无法创建 Mali 隔离目录。" "Failed to create Mali isolated directories."
+    chmod 0755 "$provider_dir" "$manifest_dir" 2>/dev/null || true
+    MALI_FINAL_PREFIX="$provider_dir/$version"
+    MALI_STAGING_DIR="$(mktemp -d "$provider_dir/.staging.${version}.XXXXXXXX")" || die "无法创建暂存目录。" "Failed to create staging directory."
+    chmod 0755 "$MALI_STAGING_DIR"
+
+    trap 'cleanup_mali_staging; cleanup' EXIT
+
+    if [[ -n "$MALI_ARCHIVE" ]]; then
+        extract_mali_tarball_to_dir "$MALI_ARCHIVE" "$MALI_STAGING_DIR"
+    else
+        local deb
+        for deb in "${MALI_DEBS[@]}"; do
+            extract_deb_to_dir "$deb" "$MALI_STAGING_DIR"
+        done
+    fi
+
+    mali_rewrite_icd_and_validate "$MALI_STAGING_DIR" "$MALI_FINAL_PREFIX" "$MALI_PROVIDER"
+
+    local status="unverified"
+    if [[ "$MALI_ALLOW_UNVERIFIED_ELF" == false ]]; then
+        local host_m
+        host_m="$(uname -m)"
+        if [[ "$host_m" == aarch64 || "$host_m" == arm64 ]] && command -v ldd >/dev/null 2>&1; then
+            local staged_ld="${MALI_RESOLVED_LIB_DIRS//$MALI_FINAL_PREFIX/$MALI_STAGING_DIR}"
+            local missing_out
+            missing_out="$(LD_LIBRARY_PATH="$staged_ld" find_missing_shared_libraries "$MALI_STAGING_DIR/${MALI_RESOLVED_ICD_LIB#"$MALI_FINAL_PREFIX/"}")"
+            [[ -z "$missing_out" ]] || die "Mali 共享库缺少依赖：$missing_out" "Mali shared library missing dependencies: $missing_out"
+            status="verified"
+        fi
+    fi
+
+    local family
+    family="$(isolated_provider_family "$MALI_PROVIDER")" || die \
+        "未知的隔离驱动提供方：$MALI_PROVIDER" "Unknown isolated driver provider: $MALI_PROVIDER"
+
+    local manifest_content
+    manifest_content="SCHEMA=1"$'\n'
+    manifest_content+="DRIVER_ID=${MALI_PROVIDER}"$'\n'
+    manifest_content+="GPU_FAMILY=${family}"$'\n'
+    manifest_content+="PROVIDER=${MALI_PROVIDER}"$'\n'
+    manifest_content+="DRIVER_VERSION=${version}"$'\n'
+    manifest_content+="ARCH=${arch}"$'\n'
+    manifest_content+="DISTRO=${distro}"$'\n'
+    manifest_content+="SOURCE_REPO=${source_repo}"$'\n'
+    manifest_content+="SOURCE_REF=${source_ref}"$'\n'
+    manifest_content+="SOURCE_SHA256=${source_sha}"$'\n'
+    manifest_content+="PREFIX=${MALI_FINAL_PREFIX}"$'\n'
+    manifest_content+="LIB_DIRS=${MALI_RESOLVED_LIB_DIRS}"$'\n'
+    manifest_content+="DRI_DIRS=${MALI_RESOLVED_DRI_DIRS}"$'\n'
+    manifest_content+="EGL_VENDOR_DIR=${MALI_RESOLVED_EGL_VENDOR}"$'\n'
+    manifest_content+="GBM_BACKENDS_PATH=${MALI_RESOLVED_GBM_PATH}"$'\n'
+    manifest_content+="ICD_PATH=${MALI_RESOLVED_ICD}"$'\n'
+    manifest_content+="ICD_LIB_PATH=${MALI_RESOLVED_ICD_LIB}"$'\n'
+    manifest_content+="RENDERERS=${MALI_RESOLVED_RENDERERS}"$'\n'
+    manifest_content+="CAPABILITIES=${MALI_RESOLVED_CAPS}"$'\n'
+    manifest_content+="STATUS=${status}"$'\n'
+
+    gpu_acquire_lock 30 || die "无法获取 GPU 状态锁。" "Failed to acquire GPU state lock."
+    trap 'gpu_release_lock; cleanup_mali_staging; cleanup' EXIT
+
+    local prefix_reused=false
+    if [[ -e "$MALI_FINAL_PREFIX" || -L "$MALI_FINAL_PREFIX" ]]; then
+        if [[ ! -d "$MALI_FINAL_PREFIX" || -L "$MALI_FINAL_PREFIX" ]]; then
+            die "隔离驱动前缀路径异常（不是普通目录）：${MALI_FINAL_PREFIX}" \
+                "Isolated driver prefix path is invalid (not a regular directory): ${MALI_FINAL_PREFIX}"
+        fi
+        if isolated_payload_trees_identical "$MALI_STAGING_DIR" "$MALI_FINAL_PREFIX"; then
+            prefix_reused=true
+        else
+            die "拒绝覆盖同版本 ${MALI_PROVIDER} (${version}) 的不同构建内容：${MALI_FINAL_PREFIX}。请递增版本号或使用完全相同的驱动包，以保留可靠回滚点。" \
+                "Refusing to overwrite ${MALI_PROVIDER} (${version}) with different content at ${MALI_FINAL_PREFIX}; use a new version or an identical package so rollback remains reliable."
+        fi
+    fi
+
+    local policy_file selected_file is_active=false active_mode='' active_renderer='' active_drm='none' active_mali=''
+    local has_selected=false policy_manual_mali=false
+    policy_file="$(gpu_cfg_policy_file)"
+    selected_file="$(gpu_cfg_selected_file)"
+    if [[ -f "$policy_file" && ! -L "$policy_file" ]] && gpu_read_policy "$policy_file"; then
+        if [[ "${GPU_POLICY[MODE]}" == manual && ( "${GPU_POLICY[DRIVER_ID]:-}" == "$MALI_PROVIDER" || "${GPU_POLICY[PROVIDER]:-}" == "$MALI_PROVIDER" ) ]]; then
+            is_active=true
+            policy_manual_mali=true
+            active_mode=manual
+            active_renderer="${GPU_POLICY[RENDERER]:-}"
+            active_drm="${GPU_POLICY[DRM_RENDER_NODE]:-none}"
+            active_mali="${GPU_POLICY[MALI_DEVICE]:-}"
+        fi
+    fi
+    if [[ -f "$selected_file" && ! -L "$selected_file" ]] && gpu_read_selected "$selected_file"; then
+        has_selected=true
+        if [[ "${GPU_SELECTED[PROVIDER]}" == "$MALI_PROVIDER" ]]; then
+            is_active=true
+            if [[ "$policy_manual_mali" == true ]]; then
+                if [[ -z "$active_mali" || "$active_mali" == none ]]; then
+                    active_mali="${GPU_SELECTED[MALI_DEVICE]:-}"
+                fi
+                if [[ -z "${GPU_POLICY[DRM_RENDER_NODE]:-}" ]]; then
+                    active_drm="${GPU_SELECTED[DRM_RENDER_NODE]:-none}"
+                fi
+            else
+                active_mode="${GPU_SELECTED[MODE]}"
+                active_renderer="${GPU_SELECTED[RENDERER]}"
+                active_drm="${GPU_SELECTED[DRM_RENDER_NODE]}"
+                active_mali="${GPU_SELECTED[MALI_DEVICE]:-}"
+            fi
+        fi
+    fi
+    if [[ "$is_active" == true && "$family" == mali-kbase && ( -z "$active_mali" || "$active_mali" == none ) ]]; then
+        gpu_resolve_probe_user || die "无法确定探测用户。" "Cannot resolve the desktop user for the Mali probe."
+        active_mali="$(gpu_first_mali_device_for_probe "$(gpu_cfg_dev_root)")" || \
+            die "没有可读写的 Mali 设备节点。" "No accessible Mali device node for the active driver."
+    fi
+    if [[ "$family" == adreno-kgsl ]]; then
+        active_mali='none'
+    fi
+    [[ -n "$active_renderer" ]] || active_renderer="${MALI_RESOLVED_RENDERERS%%,*}"
+    if [[ "$family" == adreno-kgsl && "$active_renderer" == none ]]; then
+        active_renderer=kgsl
+    fi
+
+    local will_sync_selected=false
+    if [[ "$is_active" == true && "$has_selected" == true && "${GPU_SELECTED[PROVIDER]}" == "$MALI_PROVIDER" ]]; then
+        will_sync_selected=true
+    elif [[ "$policy_manual_mali" == true && ! -e "$selected_file" && ! -L "$selected_file" ]]; then
+        # An active install before first login validates the manual selection.
+        # Publish that exact device with the manifest, without replacing a bad file.
+        will_sync_selected=true
+    fi
+    # Reusing a prefix can also mean switching back to an older installed
+    # version. Only skip the transaction if the published state already matches.
+    local selection_current=false
+    if [[ "$is_active" == false ]]; then
+        selection_current=true
+    elif [[ "$will_sync_selected" == true && "$has_selected" == true &&
+            "${GPU_SELECTED[MODE]}" == "$active_mode" &&
+            "${GPU_SELECTED[GPU_FAMILY]}" == "$family" &&
+            "${GPU_SELECTED[DRIVER_VERSION]}" == "$version" &&
+            "${GPU_SELECTED[RENDERER]}" == "$active_renderer" &&
+            "${GPU_SELECTED[DRM_RENDER_NODE]}" == "$active_drm" &&
+            "${GPU_SELECTED[MALI_DEVICE]:-none}" == "${active_mali:-none}" &&
+            ( -z "${GPU_SELECTED[MANIFEST_SHA256]:-}" ||
+              "${GPU_SELECTED[MANIFEST_SHA256]}" == "$(gpu_file_sha256 "$manifest_file")" ) ]]; then
+        selection_current=true
+    fi
+    if [[ "$prefix_reused" == true && "$selection_current" == true &&
+          -f "$manifest_file" && ! -L "$manifest_file" ]] &&
+        printf '%s' "$manifest_content" | cmp -s -- "$manifest_file" -; then
+        # Media has its own release schedule and is installed by atomic rename.
+        if [[ "$MALI_PROVIDER" == adreno && "${ADRENO_MEDIA_DOWNLOADED:-false}" == true ]]; then
+            preserve_media
+            if ! install_media_decode_driver; then
+                restore_preserved_media || true
+                die "安装媒体解码驱动失败。" "Failed to install media decode driver."
+            fi
+            MEDIA_RESTORE_PENDING=false
+        fi
+        gpu_release_lock
+        log "隔离驱动 ${MALI_PROVIDER} (${version}) 未变化，保留原回滚点。" \
+            "Isolated driver ${MALI_PROVIDER} (${version}) is unchanged. Preserved the rollback point."
+        return 0
+    fi
+
+    # Snapshot exact pre-transaction state (including .prev files) for full atomic rollback
+    local snap_dir="$WORK_DIR/mali-tx-snap"
+    gpu_snapshot_file "$manifest_file" "$snap_dir" manifest || die "无法快照原 Mali 清单。" "Failed to snapshot existing Mali manifest."
+    gpu_snapshot_file "$selected_file" "$snap_dir" selected || die "无法快照原 selected.conf。" "Failed to snapshot existing selected.conf."
+    gpu_snapshot_file "$policy_file" "$snap_dir" policy || die "无法快照原 gpu.conf。" "Failed to snapshot existing gpu.conf."
+
+    if [[ "$MALI_PROVIDER" == adreno && "${ADRENO_MEDIA_DOWNLOADED:-false}" == true ]]; then
+        preserve_media || die "无法备份现有媒体解码驱动。" "Could not preserve the existing media decode driver."
+    fi
+
+    local backup_prefix="" candidate_manifest="${manifest_file}.candidate.$$" prefix_installed=false
+    local rollback_restore_media=false
+    if [[ -f "$manifest_file" ]]; then
+        gpu_backup_file "$manifest_file" || {
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "无法备份原 Mali 清单。" "Failed to back up existing Mali manifest."
+        }
+    fi
+    if [[ "$will_sync_selected" == true && "$has_selected" == true && -f "$policy_file" && ! -L "$policy_file" ]]; then
+        gpu_backup_file "$policy_file" || {
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "无法备份原 gpu.conf。" "Failed to back up existing gpu.conf."
+        }
+    fi
+    if [[ "$prefix_reused" != true ]]; then
+        if [[ -e "$MALI_FINAL_PREFIX" || -L "$MALI_FINAL_PREFIX" ]]; then
+            local backup_candidate="$provider_dir/.backup.${version}.$$"
+            mv -Tf -- "$MALI_FINAL_PREFIX" "$backup_candidate" || {
+                mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                    "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+                die "无法备份旧版本前缀。" "Failed to back up previous version prefix."
+            }
+            backup_prefix="$backup_candidate"
+        fi
+        if ! mv -Tf -- "$MALI_STAGING_DIR" "$MALI_FINAL_PREFIX"; then
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "无法提交新 Mali 前缀。" "Failed to commit new Mali prefix."
+        fi
+        MALI_STAGING_DIR=""
+        prefix_installed=true
+    fi
+
+    if ! gpu_atomic_write "$candidate_manifest" 0644 "$manifest_content"; then
+        mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+            "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+        die "无法写入 Mali 候选驱动清单。" "Failed to write candidate Mali driver manifest."
+    fi
+
+    if [[ "$is_active" == true ]]; then
+        local init_bin=''
+        init_bin="$(mali_resolve_gpu_init_bin)" || {
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "找不到 gpu-init，无法在升级前验证当前激活的 Mali 驱动。" \
+                "gpu-init not found; cannot validate active Mali driver upgrade."
+        }
+        if ! DROIDSPACES_GPU_LOCK_HELD=1 "$init_bin" --probe-candidate "$MALI_PROVIDER" "$active_renderer" "$active_drm" "$candidate_manifest" "$active_mali"; then
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "新版本 ${MALI_PROVIDER} (${version}) 探测失败，已回滚保留原版本与当前配置。" \
+                "New ${MALI_PROVIDER} (${version}) probe failed; rolled back to previous version and preserved active configuration."
+        fi
+    fi
+
+    if ! mv -Tf -- "$candidate_manifest" "$manifest_file"; then
+        mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+            "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+        die "无法提交 Mali 驱动清单。" "Failed to commit Mali driver manifest."
+    fi
+
+    if [[ "$will_sync_selected" == true ]]; then
+        if ! gpu_write_selected_file "$active_mode" "$family" "$MALI_PROVIDER" "$active_renderer" "$version" "$active_drm" "$active_mali"; then
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" "$rollback_restore_media"
+            die "无法同步更新 selected.conf 中的驱动版本，已回滚恢复原版本与清单。" \
+                "Failed to update driver version in selected.conf; rolled back prefix and manifest."
+        fi
+    fi
+
+    if [[ "$MALI_PROVIDER" == adreno && "${ADRENO_MEDIA_DOWNLOADED:-false}" == true ]]; then
+        if ! install_media_decode_driver; then
+            mali_install_rollback_tx "$manifest_file" "$selected_file" "$policy_file" "$snap_dir" \
+                "$MALI_FINAL_PREFIX" "$backup_prefix" "$prefix_installed" "$candidate_manifest" true
+            die "安装媒体解码驱动失败，已回滚隔离 Adreno 驱动和原媒体驱动。" \
+                "Failed to install the media decode driver; rolled back the isolated Adreno driver and previous media driver."
+        fi
+        MEDIA_RESTORE_PENDING=false
+        [[ -z "$MEDIA_PRESERVED_DIR" ]] || rm -rf -- "$MEDIA_PRESERVED_DIR" || true
+    fi
+
+    [[ -z "$backup_prefix" ]] || rm -rf -- "$backup_prefix" || true
+    if [[ "$MALI_PROVIDER" == adreno && "$EUID" -eq 0 ]]; then
+        record_component_version "$version"
+    fi
+    gpu_release_lock
+    log "已安装隔离驱动 ${MALI_PROVIDER} (${version}) -> ${MALI_FINAL_PREFIX}" \
+        "Installed isolated driver ${MALI_PROVIDER} (${version}) -> ${MALI_FINAL_PREFIX}"
+}
+
+isolated_cleanup_after_uninstall() {
+    local provider="${1:-${MALI_PROVIDER:-}}"
+    local effective_uid="${2:-$EUID}"
+    if [[ "$provider" == adreno && "$effective_uid" -eq 0 ]]; then
+        rm -f -- "$COMPONENT_STATE_DIR/mesa.version" "$COMPONENT_STATE_DIR/mesa.packages.tsv" 2>/dev/null || true
+    fi
+    if [[ "$provider" == adreno && "$INSTALL_SCOPE" != mesa && -n "${MEDIA_DRIVER_INSTALL_PATH:-}" ]]; then
+        uninstall_media_driver
+    fi
+}
+
+uninstall_mali_driver() {
+    require_gpu_common
+    validate_mali_provider_name "$MALI_PROVIDER"
+    if ! mali_can_write_directly; then
+        require_root "$@"
+    fi
+    local prefix_root manifest_dir provider_dir manifest_file policy_file selected_file
+    prefix_root="$(gpu_cfg_prefix_root)"
+    manifest_dir="$(gpu_cfg_manifest_dir)"
+    provider_dir="${prefix_root%/}/$MALI_PROVIDER"
+    manifest_file="${manifest_dir%/}/${MALI_PROVIDER}.manifest"
+    policy_file="$(gpu_cfg_policy_file)"
+    selected_file="$(gpu_cfg_selected_file)"
+
+    WORK_DIR="$(mktemp -d -t uninstall-mali.XXXXXXXX)" || die "无法创建临时目录。" "Unable to create temporary directory."
+    gpu_acquire_lock 30 || die "无法获取 GPU 状态锁。" "Failed to acquire GPU state lock."
+    trap 'gpu_release_lock; cleanup' EXIT
+
+    local is_active=false had_policy=false policy_was_manual=false had_selected=false
+    if [[ -f "$policy_file" && ! -L "$policy_file" ]] && gpu_read_policy "$policy_file"; then
+        had_policy=true
+        if [[ "${GPU_POLICY[MODE]}" == manual && ( "${GPU_POLICY[DRIVER_ID]:-}" == "$MALI_PROVIDER" || "${GPU_POLICY[PROVIDER]:-}" == "$MALI_PROVIDER" ) ]]; then
+            is_active=true
+            policy_was_manual=true
+        fi
+    fi
+    if [[ -f "$selected_file" && ! -L "$selected_file" ]] && gpu_read_selected "$selected_file"; then
+        had_selected=true
+        if [[ "${GPU_SELECTED[PROVIDER]}" == "$MALI_PROVIDER" ]]; then
+            is_active=true
+        fi
+    fi
+
+    if [[ "$is_active" == false ]]; then
+        if [[ -f "$manifest_file" ]]; then
+            gpu_backup_file "$manifest_file" || true
+            rm -f -- "$manifest_file"
+        fi
+        if [[ -d "$provider_dir" && ! -L "$provider_dir" ]]; then
+            rm -rf -- "$provider_dir"
+        fi
+        isolated_cleanup_after_uninstall
+        gpu_release_lock
+        log "已卸载未选中的隔离驱动：${MALI_PROVIDER}" "Uninstalled unselected isolated driver: ${MALI_PROVIDER}"
+        return 0
+    fi
+
+    # Active driver uninstall: snapshot all state and probe replacement with --force-auto
+    # WITHOUT mutating policy_file beforehand.
+    local snap_dir="$WORK_DIR/mali-uninstall-snap" init_bin='' replaced=false
+    gpu_snapshot_file "$manifest_file" "$snap_dir" manifest || die "无法快照 Mali 清单。" "Failed to snapshot Mali manifest."
+    gpu_snapshot_file "$policy_file" "$snap_dir" policy || die "无法快照 GPU 策略。" "Failed to snapshot GPU policy."
+    gpu_snapshot_file "$selected_file" "$snap_dir" selected || die "无法快照 selected.conf。" "Failed to snapshot selected.conf."
+
+    if [[ -f "$manifest_file" ]]; then
+        gpu_backup_file "$manifest_file" || {
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            die "无法备份原 Mali 清单。" "Failed to back up Mali manifest."
+        }
+        rm -f -- "$manifest_file"
+    fi
+
+    if init_bin="$(mali_resolve_gpu_init_bin)"; then
+        if DROIDSPACES_GPU_LOCK_HELD=1 "$init_bin" --force-redetect --force-auto >/dev/null 2>&1; then
+            if gpu_read_selected "$selected_file" && [[ "${GPU_SELECTED[PROVIDER]}" != "$MALI_PROVIDER" ]]; then
+                replaced=true
+            fi
+        fi
+    fi
+
+    if [[ "$replaced" == true ]]; then
+        if [[ "$policy_was_manual" == true ]]; then
+            if ! gpu_backup_file "$policy_file" || ! gpu_atomic_write "$policy_file" 0644 $'SCHEMA=1\nMODE=auto\n'; then
+                gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+                gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+                gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+                gpu_release_lock
+                die "切换策略为 auto 失败，已回滚卸载。" "Failed to update policy to auto; rolled back uninstall."
+            fi
+        fi
+        if [[ -d "$provider_dir" && ! -L "$provider_dir" ]]; then
+            rm -rf -- "$provider_dir"
+        fi
+        isolated_cleanup_after_uninstall
+        gpu_release_lock
+        log "已卸载 ${MALI_PROVIDER} 并自动切换到 ${GPU_SELECTED[PROVIDER]}。" \
+            "Uninstalled ${MALI_PROVIDER} and transitioned active GPU profile to ${GPU_SELECTED[PROVIDER]}."
+        return 0
+    fi
+
+    if [[ "$MALI_FORCE_UNINSTALL" == true ]]; then
+        if [[ "$policy_was_manual" == true ]]; then
+            gpu_backup_file "$policy_file" || true
+            gpu_atomic_write "$policy_file" 0644 $'SCHEMA=1\nMODE=auto\n' || true
+        fi
+        if [[ -d "$provider_dir" && ! -L "$provider_dir" ]]; then
+            rm -rf -- "$provider_dir"
+        fi
+        rm -f -- "$selected_file" || true
+        isolated_cleanup_after_uninstall
+        gpu_release_lock
+        log "已强制卸载当前激活的驱动 ${MALI_PROVIDER}；下次启动将重新探测。" \
+            "Force-uninstalled active driver ${MALI_PROVIDER}; GPU re-detection will run on next boot."
+        return 0
+    fi
+
+    # Roll back cleanly so next desktop session keeps working!
+    gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+    gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+    gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+    gpu_release_lock
+    die "无法卸载当前正在使用的 ${MALI_PROVIDER}：未找到可用的替代硬件驱动（已回滚保留原配置）。请先切换到其他驱动或运行 'droidspaces-gpu --set-profile software'，或使用 --force。" \
+        "Refusing to uninstall active ${MALI_PROVIDER}: no working replacement hardware driver found (rolled back cleanly). Switch profiles or run 'droidspaces-gpu --set-profile software' first, or pass --force."
+}
+
+register_system_manifest() {
+    local kind="$1" ver="${2:-system}"
+    shift $(( $# >= 2 ? 2 : $# ))
+    require_gpu_common
+    if ! mali_can_write_directly; then
+        require_root "$@"
+    fi
+    local manifest_dir manifest_file icd_path="" icd_lib="" lib_dirs="" dri_dirs="" egl_dir="" gbm_dir=""
+    manifest_dir="$(gpu_cfg_manifest_dir)"
+    gpu_mkdir_traversable "$manifest_dir" || die "无法创建清单目录：$manifest_dir" "Failed to create manifest directory: $manifest_dir"
+    chmod 0755 "$manifest_dir" 2>/dev/null || true
+
+    local d
+    for d in /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib; do
+        [[ -d "$d" ]] && lib_dirs+="${lib_dirs:+:}$d"
+        [[ -d "$d/dri" ]] && dri_dirs+="${dri_dirs:+:}$d/dri"
+        [[ -d "$d/gbm" ]] && gbm_dir+="${gbm_dir:+:}$d/gbm"
+    done
+    [[ -n "$lib_dirs" ]] || lib_dirs="/usr/lib/aarch64-linux-gnu"
+    [[ -n "$dri_dirs" ]] || dri_dirs="/usr/lib/aarch64-linux-gnu/dri"
+    for d in /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d; do
+        [[ -d "$d" ]] && { egl_dir="$d"; break; }
+    done
+
+    local cand content
+    if [[ "$kind" == adreno ]]; then
+        for cand in /usr/share/vulkan/icd.d/freedreno_icd.aarch64.json /usr/share/vulkan/icd.d/freedreno_icd.json; do
+            if [[ -f "$cand" ]]; then icd_path="$cand"; break; fi
+        done
+        for cand in /usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so /usr/lib64/libvulkan_freedreno.so /usr/lib/libvulkan_freedreno.so; do
+            if [[ -f "$cand" ]]; then icd_lib="$cand"; break; fi
+        done
+    else
+        for cand in /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /usr/share/vulkan/icd.d/lvp_icd.json; do
+            if [[ -f "$cand" ]]; then icd_path="$cand"; break; fi
+        done
+        for cand in /usr/lib/aarch64-linux-gnu/libvulkan_lvp.so /usr/lib64/libvulkan_lvp.so /usr/lib/libvulkan_lvp.so; do
+            if [[ -f "$cand" ]]; then icd_lib="$cand"; break; fi
+        done
+    fi
+    if [[ -n "$icd_path" && -z "$icd_lib" ]] && command -v python3 >/dev/null 2>&1; then
+        icd_lib="$(python3 - "$icd_path" "$lib_dirs" <<'PY' 2>/dev/null || true
+import json, os, sys
+icd_path, lib_dirs_raw = sys.argv[1], sys.argv[2]
+with open(icd_path, "r", encoding="utf-8") as f:
+    raw_lib = json.load(f)["ICD"]["library_path"]
+if not isinstance(raw_lib, str) or not raw_lib:
+    sys.exit(1)
+cand = ""
+if raw_lib.startswith("/"):
+    cand = raw_lib
+elif "/" in raw_lib:
+    cand = os.path.join(os.path.dirname(icd_path), raw_lib)
+else:
+    for d in [d for d in lib_dirs_raw.split(":") if d] + ["/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib"]:
+        p = os.path.join(d, raw_lib)
+        if os.path.isfile(p) and os.access(p, os.R_OK):
+            cand = p
+            break
+if cand and os.path.isfile(cand) and os.access(cand, os.R_OK):
+    print(cand)
+else:
+    sys.exit(1)
+PY
+)"
+    fi
+    if [[ -n "$icd_path" && -z "$icd_lib" ]]; then
+        icd_path=""
+    fi
+
+    if [[ "$kind" == adreno ]]; then
+        manifest_file="${manifest_dir%/}/adreno.manifest"
+        content="SCHEMA=1"$'\n'"DRIVER_ID=adreno"$'\n'"GPU_FAMILY=adreno-kgsl"$'\n'"PROVIDER=adreno"$'\n'
+        content+="DRIVER_VERSION=${ver}"$'\n'"ARCH=arm64"$'\n'"DISTRO=system"$'\n'
+        content+="SOURCE_REPO=https://github.com/lfdevs/mesa-for-android-container"$'\n'"SOURCE_REF=system"$'\n'"SOURCE_SHA256=local"$'\n'
+        content+="PREFIX=/usr"$'\n'"LIB_DIRS=${lib_dirs}"$'\n'"DRI_DIRS=${dri_dirs}"$'\n'
+        content+="EGL_VENDOR_DIR=${egl_dir}"$'\n'"GBM_BACKENDS_PATH=${gbm_dir}"$'\n'
+        content+="ICD_PATH=${icd_path}"$'\n'"ICD_LIB_PATH=${icd_lib}"$'\n'
+        content+="RENDERERS=kgsl,zink"$'\n'"CAPABILITIES=kgsl,turnip,zink"$'\n'"STATUS=verified"$'\n'
+    else
+        manifest_file="${manifest_dir%/}/software.manifest"
+        content="SCHEMA=1"$'\n'"DRIVER_ID=software"$'\n'"GPU_FAMILY=software"$'\n'"PROVIDER=software"$'\n'
+        content+="DRIVER_VERSION=${ver}"$'\n'"ARCH=arm64"$'\n'"DISTRO=system"$'\n'
+        content+="SOURCE_REPO=system"$'\n'"SOURCE_REF=system"$'\n'"SOURCE_SHA256=local"$'\n'
+        content+="PREFIX=/usr"$'\n'"LIB_DIRS=${lib_dirs}"$'\n'"DRI_DIRS=${dri_dirs}"$'\n'
+        content+="EGL_VENDOR_DIR=${egl_dir}"$'\n'"GBM_BACKENDS_PATH=${gbm_dir}"$'\n'
+        content+="ICD_PATH=${icd_path}"$'\n'"ICD_LIB_PATH=${icd_lib}"$'\n'
+        content+="RENDERERS=llvmpipe,softpipe"$'\n'"CAPABILITIES=software,llvmpipe,softpipe"$'\n'"STATUS=verified"$'\n'
+    fi
+    local lock_acquired=false
+    if [[ "${DROIDSPACES_GPU_LOCK_HELD:-0}" != 1 ]]; then
+        gpu_acquire_lock 30 || die "无法获取 GPU 状态锁。" "Failed to acquire GPU state lock."
+        lock_acquired=true
+    fi
+
+    local policy_file selected_file is_active=false policy_manual_kind=false sync_selected=false snap_dir
+    local active_mode='' active_family='' active_renderer='' active_drm='none' active_mali='none'
+    local candidate_manifest="${manifest_file}.candidate.$$"
+    policy_file="$(gpu_cfg_policy_file)"
+    selected_file="$(gpu_cfg_selected_file)"
+    if [[ -f "$policy_file" && ! -L "$policy_file" ]] && gpu_read_policy "$policy_file"; then
+        if [[ "${GPU_POLICY[MODE]}" == manual && ( "${GPU_POLICY[DRIVER_ID]:-}" == "$kind" || "${GPU_POLICY[PROVIDER]:-}" == "$kind" ) ]]; then
+            is_active=true
+            policy_manual_kind=true
+            active_mode=manual
+            active_family="${GPU_POLICY[GPU_FAMILY]:-}"
+            active_renderer="${GPU_POLICY[RENDERER]:-}"
+            active_drm="${GPU_POLICY[DRM_RENDER_NODE]:-none}"
+            active_mali="${GPU_POLICY[MALI_DEVICE]:-none}"
+        fi
+    fi
+    if [[ -f "$selected_file" && ! -L "$selected_file" ]] && gpu_read_selected "$selected_file"; then
+        if [[ "${GPU_SELECTED[PROVIDER]}" == "$kind" ]]; then
+            is_active=true
+            if [[ "$policy_manual_kind" == true ]]; then
+                if [[ -z "${GPU_POLICY[DRM_RENDER_NODE]:-}" ]]; then
+                    active_drm="${GPU_SELECTED[DRM_RENDER_NODE]:-none}"
+                fi
+                if [[ -z "$active_mali" || "$active_mali" == none ]]; then
+                    active_mali="${GPU_SELECTED[MALI_DEVICE]:-none}"
+                fi
+            else
+                active_mode="${GPU_SELECTED[MODE]}"
+                active_family="${GPU_SELECTED[GPU_FAMILY]}"
+                active_renderer="${GPU_SELECTED[RENDERER]}"
+                active_drm="${GPU_SELECTED[DRM_RENDER_NODE]}"
+                active_mali="${GPU_SELECTED[MALI_DEVICE]:-none}"
+            fi
+            sync_selected=true
+        fi
+    fi
+    if [[ -z "$active_family" ]]; then
+        [[ "$kind" == adreno ]] && active_family=adreno-kgsl || active_family=software
+    fi
+    if [[ -z "$active_renderer" ]]; then
+        [[ "$kind" == adreno ]] && active_renderer=kgsl || active_renderer=llvmpipe
+    fi
+    [[ -n "$active_drm" ]] || active_drm=none
+    [[ -n "$active_mali" ]] || active_mali=none
+
+    snap_dir="$(mktemp -d)" || {
+        [[ "$lock_acquired" == false ]] || gpu_release_lock
+        die "无法创建快照目录。" "Failed to create snapshot directory."
+    }
+    if ! gpu_snapshot_file "$manifest_file" "$snap_dir" manifest || \
+       ! gpu_snapshot_file "$selected_file" "$snap_dir" selected || \
+       ! gpu_snapshot_file "$policy_file" "$snap_dir" policy; then
+        rm -rf -- "$snap_dir" 2>/dev/null || true
+        [[ "$lock_acquired" == false ]] || gpu_release_lock
+        die "无法快照原清单：$manifest_file" "Failed to snapshot existing manifest: $manifest_file"
+    fi
+    if [[ -f "$manifest_file" && ! -L "$manifest_file" ]]; then
+        gpu_backup_file "$manifest_file" || {
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+            rm -rf -- "$snap_dir" 2>/dev/null || true
+            [[ "$lock_acquired" == false ]] || gpu_release_lock
+            die "无法备份原清单：$manifest_file" "Failed to back up existing manifest: $manifest_file"
+        }
+    fi
+    if [[ "$sync_selected" == true && -f "$policy_file" && ! -L "$policy_file" ]]; then
+        gpu_backup_file "$policy_file" || {
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+            rm -rf -- "$snap_dir" 2>/dev/null || true
+            [[ "$lock_acquired" == false ]] || gpu_release_lock
+            die "无法备份原 gpu.conf：$policy_file" "Failed to back up existing gpu.conf: $policy_file"
+        }
+    fi
+
+    if ! gpu_atomic_write "$candidate_manifest" 0644 "$content"; then
+        rm -f -- "$candidate_manifest" 2>/dev/null || true
+        gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+        gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+        gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+        rm -rf -- "$snap_dir" 2>/dev/null || true
+        [[ "$lock_acquired" == false ]] || gpu_release_lock
+        die "无法写入候选清单：$candidate_manifest" "Failed to write candidate manifest: $candidate_manifest"
+    fi
+
+    if [[ "$is_active" == true ]]; then
+        local init_bin=''
+        init_bin="$(mali_resolve_gpu_init_bin)" || {
+            rm -f -- "$candidate_manifest" 2>/dev/null || true
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+            gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+            rm -rf -- "$snap_dir" 2>/dev/null || true
+            [[ "$lock_acquired" == false ]] || gpu_release_lock
+            die "找不到 gpu-init，无法在注册前验证当前激活的 ${kind} 驱动。" \
+                "gpu-init not found; cannot validate active ${kind} driver registration."
+        }
+        if ! DROIDSPACES_GPU_LOCK_HELD=1 "$init_bin" --probe-candidate "$kind" "$active_renderer" "$active_drm" "$candidate_manifest" "$active_mali"; then
+            rm -f -- "$candidate_manifest" 2>/dev/null || true
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+            gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+            rm -rf -- "$snap_dir" 2>/dev/null || true
+            [[ "$lock_acquired" == false ]] || gpu_release_lock
+            die "新版本 ${kind} (${ver}) 探测失败，已回滚保留原清单与当前配置。" \
+                "New ${kind} (${ver}) probe failed; rolled back manifest and preserved active configuration."
+        fi
+    fi
+
+    if ! chmod 0644 "$candidate_manifest" || ! mv -f -- "$candidate_manifest" "$manifest_file"; then
+        rm -f -- "$candidate_manifest" 2>/dev/null || true
+        gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+        gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+        gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+        rm -rf -- "$snap_dir" 2>/dev/null || true
+        [[ "$lock_acquired" == false ]] || gpu_release_lock
+        die "无法提交清单：$manifest_file" "Failed to commit manifest: $manifest_file"
+    fi
+
+    if [[ "$sync_selected" == true ]]; then
+        if ! gpu_write_selected_file "$active_mode" "$active_family" "$kind" "$active_renderer" "$ver" "$active_drm" "$active_mali"; then
+            gpu_rollback_snapshot "$manifest_file" "$snap_dir" manifest || true
+            gpu_rollback_snapshot "$selected_file" "$snap_dir" selected || true
+            gpu_rollback_snapshot "$policy_file" "$snap_dir" policy || true
+            rm -rf -- "$snap_dir" 2>/dev/null || true
+            [[ "$lock_acquired" == false ]] || gpu_release_lock
+            die "无法同步更新 selected.conf 中的驱动版本，已回滚清单。" \
+                "Failed to synchronize driver version in selected.conf; rolled back manifest."
+        fi
+    fi
+
+    rm -rf -- "$snap_dir" 2>/dev/null || true
+    [[ "$lock_acquired" == false ]] || gpu_release_lock
+    log "已注册驱动清单：${manifest_file}" "Registered driver manifest: ${manifest_file}"
+}
+
+legacy_compat_require_tools() {
+    local tool
+    for tool in dpkg-query dpkg python3; do
+        command -v "$tool" >/dev/null 2>&1 || die \
+            "旧版 Turnip 兼容包管理需要 ${tool}。" \
+            "Legacy Turnip ICD compatibility management requires ${tool}."
+    done
+}
+
+legacy_compat_dpkg_path() {
+    local rooted="$1" root
+    root="$(system_root)"
+    if [[ -n "$root" && "$rooted" == "$root"/* ]]; then
+        printf '%s' "${rooted#"$root"}"
+    else
+        printf '%s' "$rooted"
+    fi
+}
+
+legacy_compat_query_providers() {
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    # binary:Package can append :arm64. Compare the unqualified name only
+    # after checking the provider architecture, including held packages.
+    LC_ALL=C dpkg-query -W -f='${Package}\t${db:Status-Abbrev}\t${Provides}\t${Architecture}\n' 2>/dev/null | \
+        awk -F '\t' '
+            {
+                status = $2
+                gsub(/[[:space:]]/, "", status)
+                if (status !~ /^[ih]i$/ || ($4 != "arm64" && $4 != "all")) next
+                n = split($3, tokens, ",")
+                for (i = 1; i <= n; i++) {
+                    token = tokens[i]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", token)
+                    if (token ~ /^vulkan-icd([[:space:]]|$|\()/) {
+                        print $1
+                        break
+                    }
+                }
+            }
+        ' | LC_ALL=C sort -u
+}
+
+legacy_compat_installed_version() {
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    local output
+    output="$(LC_ALL=C dpkg-query -W -f='${db:Status-Abbrev}\t${Version}\n' droidspaces-turnip-icd 2>/dev/null)" || return 1
+    output="${output%%$'\n'*}"
+    [[ "${output%%$'\t'*}" == ii* ]] || return 1
+    printf '%s' "${output#*$'\t'}"
+}
+
+legacy_compat_is_installed() {
+    legacy_compat_installed_version >/dev/null 2>&1
+}
+
+legacy_compat_has_record() {
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    local output status
+    output="$(LC_ALL=C dpkg-query -W -f='${db:Status-Abbrev}\t${Version}\n' droidspaces-turnip-icd 2>/dev/null)" || return 1
+    output="${output%%$'\n'*}"
+    status="${output%%$'\t'*}"
+    [[ "$status" == i* || "$status" == rc ]] || return 1
+    [[ -n "$output" ]]
+}
+
+legacy_compat_path_owners() {
+    local rooted="$1" query output line owner
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    query="$(legacy_compat_dpkg_path "$rooted")"
+    output="$(LC_ALL=C dpkg-query -S "$query" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        owner="${line%%:*}"
+        # dpkg-query -S prints "pkg[,pkg]: /path" or "diversion by ..."
+        case "$line" in
+            *": $query"|*": ${query#/}"*) ;;
+        esac
+        if [[ "$owner" == *" "* || "$owner" == "diversion"* ]]; then
+            continue
+        fi
+        local IFS=','
+        local part
+        for part in $owner; do
+            [[ -n "$part" ]] || continue
+            printf '%s\n' "$part"
+        done
+    done <<< "$output" | LC_ALL=C sort -u
+}
+
+legacy_compat_package_version() {
+    local package="$1" version
+    version="$(LC_ALL=C dpkg-query -W -f='${Version}' "$package" 2>/dev/null)" || return 1
+    version="${version%%$'\n'*}"
+    [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,63}$ ]] || return 1
+    printf '%s' "$version"
+}
+
+legacy_compat_current_state_paths() {
+    local root; root="$(system_root)"
+    local line path
+    if command -v dpkg-query >/dev/null 2>&1; then
+        while IFS= read -r line; do
+            [[ "$line" == /usr/* || "$line" == /lib/* || "$line" == /etc/* ]] || continue
+            path="${root}${line}"
+            if [[ -f "$path" || -L "$path" ]]; then
+                printf '%s\n' "$path"
+            fi
+        done < <(LC_ALL=C dpkg-query -L droidspaces-turnip-icd 2>/dev/null || true)
+    fi
+}
+
+legacy_compat_detect_turnip() {
+    LEGACY_TURNIP_ICD=""
+    LEGACY_TURNIP_LIB=""
+    LEGACY_TURNIP_LIB_REAL=""
+    LEGACY_TURNIP_ERROR=""
+    local root icd_dir cand
+    root="$(system_root)"
+    icd_dir="$root/usr/share/vulkan/icd.d"
+    local -a candidates=()
+    for cand in "$icd_dir/freedreno_icd.aarch64.json" "$icd_dir/freedreno_icd.json"; do
+        [[ -e "$cand" || -L "$cand" ]] && candidates+=("$cand")
+    done
+    if ((${#candidates[@]} == 0)); then
+        LEGACY_TURNIP_ERROR="未找到 freedreno/Turnip 的 Vulkan ICD JSON（$icd_dir）"
+        return 1
+    fi
+    if [[ -e "$icd_dir/freedreno_icd.aarch64.json" || -L "$icd_dir/freedreno_icd.aarch64.json" ]]; then
+        LEGACY_TURNIP_ICD="$icd_dir/freedreno_icd.aarch64.json"
+    else
+        LEGACY_TURNIP_ICD="${candidates[0]}"
+    fi
+    if ((${#candidates[@]} > 1)); then
+        LEGACY_TURNIP_ERROR="检测到多个 freedreno/Turnip ICD JSON，拒绝重复注册：${candidates[*]}"
+        return 1
+    fi
+    if [[ ! -f "$LEGACY_TURNIP_ICD" || -L "$LEGACY_TURNIP_ICD" || ! -r "$LEGACY_TURNIP_ICD" ]]; then
+        LEGACY_TURNIP_ERROR="Turnip ICD JSON 不是可读的普通文件：$LEGACY_TURNIP_ICD"
+        return 1
+    fi
+    local resolved
+    resolved="$(python3 - "$root" "$LEGACY_TURNIP_ICD" <<'PY'
+import json, os, sys
+root = sys.argv[1].rstrip("/")
+icd_path = sys.argv[2]
+try:
+    data = json.load(open(icd_path, "r", encoding="utf-8"))
+    raw = data["ICD"]["library_path"]
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("missing ICD.library_path")
+except Exception as exc:
+    raise SystemExit(f"invalid ICD JSON: {exc}")
+def rooted(path):
+    if path.startswith("/"):
+        return (root + path) if root else path
+    return None
+cand = None
+if raw.startswith("/"):
+    cand = rooted(raw)
+elif "/" in raw:
+    cand = os.path.join(os.path.dirname(icd_path), raw)
+else:
+    for rel in ("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib",
+                "/lib/aarch64-linux-gnu", "/lib64", "/lib"):
+        p = rooted(rel + "/" + raw)
+        if p and os.path.exists(p):
+            cand = p
+            break
+if not cand or not os.path.exists(cand):
+    raise SystemExit(f"ICD library_path not found: {raw}")
+base = root if root else "/"
+real = os.path.realpath(cand)
+if not (real == base or real.startswith(base.rstrip("/") + "/")):
+    raise SystemExit(f"ICD library_path escapes target root: {raw}")
+print(os.path.normpath(cand))
+print(real)
+PY
+)" || {
+        LEGACY_TURNIP_ERROR="无法解析旧版 Turnip ICD：$LEGACY_TURNIP_ICD（$resolved）"
+        return 1
+    }
+    LEGACY_TURNIP_LIB="$(printf '%s\n' "$resolved" | sed -n '1p')"
+    LEGACY_TURNIP_LIB_REAL="$(printf '%s\n' "$resolved" | sed -n '2p')"
+    [[ -n "$LEGACY_TURNIP_LIB" && -n "$LEGACY_TURNIP_LIB_REAL" ]] || {
+        LEGACY_TURNIP_ERROR="无法确定 Turnip 驱动库路径"
+        return 1
+    }
+    if [[ ! -f "$LEGACY_TURNIP_LIB_REAL" || ! -r "$LEGACY_TURNIP_LIB_REAL" ]]; then
+        LEGACY_TURNIP_ERROR="Turnip 驱动库不存在或不可读：$LEGACY_TURNIP_LIB_REAL"
+        return 1
+    fi
+    validate_elf64_aarch64_file "$LEGACY_TURNIP_LIB_REAL" || {
+        LEGACY_TURNIP_ERROR="Turnip 驱动库不是 AArch64 ELF 共享对象：$LEGACY_TURNIP_LIB_REAL"
+        return 1
+    }
+    validate_elf_exports_vk_icd "$LEGACY_TURNIP_LIB_REAL" || {
+        LEGACY_TURNIP_ERROR="Turnip 驱动库未导出 vk_icdGetInstanceProcAddr：$LEGACY_TURNIP_LIB_REAL"
+        return 1
+    }
+    local cls='unknown'
+    if declare -F gpu_classify_icd >/dev/null 2>&1; then
+        cls="$(gpu_classify_icd "$LEGACY_TURNIP_ICD" "$LEGACY_TURNIP_LIB_REAL" 2>/dev/null || true)"
+    else
+        local all_lc="${LEGACY_TURNIP_ICD,,} ${LEGACY_TURNIP_LIB_REAL,,}"
+        case "$all_lc" in
+            *freedreno*|*turnip*) cls=adreno ;;
+        esac
+    fi
+    if [[ "$cls" != adreno ]]; then
+        LEGACY_TURNIP_ERROR="现有 Vulkan ICD 不属于高通 Turnip（分类：$cls）：$LEGACY_TURNIP_ICD"
+        return 1
+    fi
+    if [[ "$(uname -m)" == aarch64 || "$(uname -m)" == arm64 ]] && command -v ldd >/dev/null 2>&1; then
+        local missing
+        missing="$(find_missing_shared_libraries "$LEGACY_TURNIP_LIB_REAL" 2>/dev/null || true)"
+        if [[ -n "$missing" ]]; then
+            LEGACY_TURNIP_ERROR="Turnip 驱动库缺少运行时依赖：$missing"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+legacy_compat_snapshot_paths() {
+    local snap_dir="$1"
+    shift
+    local root; root="$(system_root)"
+    python3 - "$root" "$snap_dir" "$@" <<'PY'
+import json, os, shutil, sys
+root = sys.argv[1].rstrip("/")
+snap = sys.argv[2]
+os.makedirs(snap, exist_ok=True)
+entries = []
+for idx, src in enumerate(sys.argv[3:]):
+    if root:
+        if not (src == root or src.startswith(root + "/")):
+            raise SystemExit(f"snapshot path outside system root: {src}")
+        rel = os.path.relpath(src, root)
+    else:
+        rel = src.lstrip("/")
+    if not rel or rel.startswith(".."):
+        raise SystemExit(f"unsafe snapshot path: {src}")
+    dst = os.path.join(snap, "files", rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    kind = "missing"
+    if os.path.islink(src):
+        kind = "symlink"
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isfile(src):
+        kind = "file"
+        shutil.copy2(src, dst)
+    entries.append({"path": rel, "kind": kind})
+with open(os.path.join(snap, "state.json"), "w", encoding="utf-8") as fh:
+    json.dump(entries, fh)
+PY
+}
+
+legacy_compat_restore_paths() {
+    local snap_dir="$1"
+    local root; root="$(system_root)"
+    [[ -f "$snap_dir/state.json" ]] || return 1
+    python3 - "$root" "$snap_dir" <<'PY'
+import json, os, shutil, sys
+root = sys.argv[1].rstrip("/")
+snap = sys.argv[2]
+entries = json.load(open(os.path.join(snap, "state.json"), encoding="utf-8"))
+for entry in reversed(entries):
+    rel = entry["path"]
+    dst = os.path.join(root, rel) if root else "/" + rel
+    src = os.path.join(snap, "files", rel)
+    kind = entry["kind"]
+    if os.path.lexists(dst):
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            raise SystemExit(f"refusing to replace directory during rollback: {dst}")
+        os.unlink(dst)
+    if kind == "file":
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    elif kind == "symlink":
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.symlink(os.readlink(src), dst)
+PY
+}
+
+legacy_compat_build_deb() {
+    local out_deb="$1" control_file="$2"
+    shift 2
+    local root; root="$(system_root)"
+    python3 - "$root" "$out_deb" "$control_file" "$@" <<'PY'
+import gzip, hashlib, io, os, stat, sys, tarfile, time
+root = sys.argv[1].rstrip("/")
+out_deb, control_file = sys.argv[2], sys.argv[3]
+payload = sys.argv[4:]
+
+def ar_member(name, data):
+    header = (
+        f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n"
+    ).encode("ascii")
+    pad = b"\n" if len(data) % 2 == 1 else b""
+    return header + data + pad
+
+def tar_gz_bytes(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for info, content in entries:
+            tf.addfile(info, content)
+    return gzip.compress(buf.getvalue(), mtime=0)
+
+def tar_info(name, mode, size=0, kind=tarfile.REGTYPE, linkname=""):
+    info = tarfile.TarInfo(name)
+    info.mode = mode
+    info.size = size
+    info.type = kind
+    info.linkname = linkname
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = "root"
+    return info
+
+control_bytes = open(control_file, "rb").read()
+ctrl_entries = [(tar_info("./control", 0o644, len(control_bytes)), io.BytesIO(control_bytes))]
+
+md5_lines = []
+data_entries = []
+seen = set()
+for src in payload:
+    if root:
+        if not src.startswith(root + "/"):
+            raise SystemExit(f"payload outside system root: {src}")
+        rel = src[len(root) + 1:]
+    else:
+        rel = src.lstrip("/")
+    if not rel or rel.startswith("..") or "/../" in rel:
+        raise SystemExit(f"unsafe payload path: {src}")
+    if rel in seen:
+        continue
+    seen.add(rel)
+    name = "./" + rel
+    if os.path.islink(src):
+        target = os.readlink(src)
+        if root and target.startswith(root + "/"):
+            target = target[len(root):]
+        info = tar_info(name, 0o777, 0, tarfile.SYMTYPE, target)
+        data_entries.append((info, None))
+    elif os.path.isfile(src):
+        data = open(src, "rb").read()
+        mode = stat.S_IMODE(os.lstat(src).st_mode)
+        data_entries.append((tar_info(name, mode, len(data)), io.BytesIO(data)))
+        md5_lines.append(f"{hashlib.md5(data).hexdigest()}  {rel}\n")
+    else:
+        raise SystemExit(f"payload path missing: {src}")
+
+md5_bytes = "".join(sorted(md5_lines)).encode("utf-8")
+ctrl_entries.append((tar_info("./md5sums", 0o644, len(md5_bytes)), io.BytesIO(md5_bytes)))
+control_gz = tar_gz_bytes(ctrl_entries)
+data_gz = tar_gz_bytes(data_entries)
+
+ar = b"!<arch>\n"
+ar += ar_member("debian-binary", b"2.0\n")
+ar += ar_member("control.tar.gz", control_gz)
+ar += ar_member("data.tar.gz", data_gz)
+with open(out_deb, "wb") as fh:
+    fh.write(ar)
+os.chmod(out_deb, 0o644)
+PY
+}
+
+legacy_compat_prepare_package() {
+    local state_version="" version safe hash base_hash dep_hash deps_text=''
+    local root; root="$(system_root)"
+    local -a payload=() depends=() owners=()
+    local path owner owner_version
+
+    legacy_compat_detect_turnip || die "无法创建 droidspaces-turnip-icd：$LEGACY_TURNIP_ERROR" \
+        "Cannot create droidspaces-turnip-icd: $LEGACY_TURNIP_ERROR"
+
+    local -a driver_paths=("$LEGACY_TURNIP_ICD" "$LEGACY_TURNIP_LIB")
+    [[ "$LEGACY_TURNIP_LIB_REAL" == "$LEGACY_TURNIP_LIB" ]] || driver_paths+=("$LEGACY_TURNIP_LIB_REAL")
+    for path in "${driver_paths[@]}"; do
+        mapfile -t owners < <(legacy_compat_path_owners "$path" 2>/dev/null || true)
+        local other_owner=''
+        for owner in "${owners[@]}"; do
+            [[ "$owner" == droidspaces-turnip-icd ]] && continue
+            other_owner="$owner"
+            owner_version="$(legacy_compat_package_version "$owner")" || \
+                die "无法读取负责 $(legacy_compat_dpkg_path "$path") 的软件包 ${owner} 版本。" \
+                    "Cannot read version of owner package ${owner} for $(legacy_compat_dpkg_path "$path")."
+            depends+=("${owner} (= ${owner_version})")
+        done
+        if [[ -z "$other_owner" ]]; then
+            payload+=("$path")
+        fi
+    done
+
+    # If a driver symlink is included, ensure its real target is also managed
+    # (or strictly depended upon) without ever duplicating an owned path.
+    if [[ "$LEGACY_TURNIP_LIB" != "$LEGACY_TURNIP_LIB_REAL" ]]; then
+        mapfile -t owners < <(legacy_compat_path_owners "$LEGACY_TURNIP_LIB_REAL" 2>/dev/null || true)
+        local target_other=''
+        for owner in "${owners[@]}"; do
+            [[ "$owner" == droidspaces-turnip-icd ]] && continue
+            target_other="$owner"
+            owner_version="$(legacy_compat_package_version "$owner")" || \
+                die "无法读取驱动库目标路径的属主包版本：$owner" "Cannot read owner package version: $owner"
+            depends+=("${owner} (= ${owner_version})")
+        done
+        if [[ -z "$target_other" ]]; then
+            local have
+            have=false
+            for path in "${payload[@]}"; do
+                [[ "$path" == "$LEGACY_TURNIP_LIB_REAL" ]] && have=true
+            done
+            [[ "$have" == true ]] || payload+=("$LEGACY_TURNIP_LIB_REAL")
+        fi
+    fi
+
+    # Deduplicate while preserving deterministic order.
+    local -a uniq_payload=() uniq_depends=()
+    local item seen
+    for item in "${payload[@]}"; do
+        seen=false
+        for path in "${uniq_payload[@]}"; do
+            [[ "$path" == "$item" ]] && { seen=true; break; }
+        done
+        [[ "$seen" == true ]] || uniq_payload+=("$item")
+    done
+    for item in "${depends[@]}"; do
+        seen=false
+        for path in "${uniq_depends[@]}"; do
+            [[ "$path" == "$item" ]] && { seen=true; break; }
+        done
+        [[ "$seen" == true ]] || uniq_depends+=("$item")
+    done
+    ((${#uniq_payload[@]} > 0 || ${#uniq_depends[@]} > 0)) || die \
+        "没有可管理的 Turnip 文件或真实驱动依赖，拒绝创建空兼容包。" \
+        "No Turnip files or real driver dependencies to manage; refusing to create an empty compatibility package."
+
+    legacy_compat_require_tools
+    local mesa_version_file
+    mesa_version_file="$(rooted_path /var/lib/droidspaces-tui/components/mesa.version)"
+    if [[ -f "$mesa_version_file" && -r "$mesa_version_file" ]]; then
+        IFS= read -r state_version < "$mesa_version_file" || state_version=""
+    fi
+    base_hash="$({
+        sha256sum -- "$LEGACY_TURNIP_ICD" "$LEGACY_TURNIP_LIB_REAL"
+        printf '%s\n' "${uniq_depends[@]}"
+    } | sha256sum | awk '{print $1}')"
+    base_hash="${base_hash:0:12}"
+    if [[ -n "$state_version" ]]; then
+        safe="${state_version//[^0-9A-Za-z.+~-]/.}"
+        safe="${safe#.}"; safe="${safe%.}"
+    else
+        safe="local"
+    fi
+    [[ -n "$safe" ]] || safe="local"
+    version="1.0+${safe}+sha256.${base_hash}"
+    if [[ ${#uniq_depends[@]} -gt 0 ]]; then
+        printf -v deps_text '%s, ' "${uniq_depends[@]}"
+        deps_text="${deps_text%, }"
+    fi
+    local control_file
+    control_file="$(mktemp "$WORK_DIR/turnip-icd-control.XXXXXXXX")" || die \
+        "无法创建兼容包 control 文件。" "Unable to create compatibility package control file."
+    {
+        printf 'Package: droidspaces-turnip-icd\n'
+        printf 'Version: %s\n' "$version"
+        printf 'Architecture: arm64\n'
+        printf 'Maintainer: Droidspaces <noreply@localhost>\n'
+        printf 'Section: graphics\n'
+        printf 'Priority: optional\n'
+        printf 'Provides: vulkan-icd\n'
+        [[ -z "$deps_text" ]] || printf 'Depends: %s\n' "$deps_text"
+        printf 'Description: Droidspaces managed Turnip Vulkan ICD for legacy Mesa\n'
+        printf ' Registers the validated Turnip ICD and driver library already installed by\n'
+        printf ' the legacy Droidspaces Mesa overlay as the debconf/APT virtual vulkan-icd.\n'
+    } > "$control_file"
+    LEGACY_COMPAT_VERSION="$version"
+    LEGACY_COMPAT_DEPS="$deps_text"
+    LEGACY_COMPAT_DEB="$WORK_DIR/droidspaces-turnip-icd_${version}_arm64.deb"
+    LEGACY_COMPAT_PAYLOAD=("${uniq_payload[@]}")
+    legacy_compat_build_deb "$LEGACY_COMPAT_DEB" "$control_file" "${uniq_payload[@]}"
+    rm -f -- "$control_file" || true
+    [[ -s "$LEGACY_COMPAT_DEB" ]] || die "生成 droidspaces-turnip-icd 兼容包失败。" \
+        "Failed to build the droidspaces-turnip-icd compatibility package."
+}
+
+legacy_compat_cache_deb() {
+    printf '%s' "$(rooted_path /var/lib/droidspaces-turnip-icd/last.deb)"
+}
+
+# Only legacy_compat_build_deb produces this private cache. Check its exact
+# format, including the gzip trailers and the payload described by md5sums.
+legacy_compat_cache_transaction() {
+    local action="$1" expected="$2" transfer_file="${3:-}" cache
+    cache="$(legacy_compat_cache_deb)"
+    python3 - "$action" "$expected" "$cache" "$transfer_file" <<'PY'
+import gzip, hashlib, io, os, re, sys, tarfile, tempfile
+from email.parser import BytesParser
+from pathlib import Path
+
+action, expected, filename, transfer = sys.argv[1:]
+cache = Path(filename)
+sidecar = Path(filename + ".sha256")
+deb = Path(transfer) if action == "save" else cache
+
+def require(condition):
+    if not condition:
+        raise SystemExit(1)
+
+require(expected and deb.is_file() and not deb.is_symlink())
+data = deb.read_bytes()
+digest = (hashlib.sha256(data).hexdigest() + "\n").encode()
+if action == "check":
+    require(sidecar.is_file() and not sidecar.is_symlink() and sidecar.read_bytes() == digest)
+
+require(data.startswith(b"!<arch>\n"))
+pos = 8
+def member(name):
+    global pos
+    header = data[pos:pos + 60]
+    require(len(header) == 60 and header[:16].rstrip() == name and header[58:] == b"\x60\n")
+    require(header[48:58].strip().isdigit())
+    size = int(header[48:58])
+    start = pos + 60
+    end = start + size
+    pos = end + size % 2
+    require(pos <= len(data) and data[end:pos] == b"\n" * (size % 2))
+    return data[start:end]
+
+def archive(name):
+    raw = gzip.decompress(member(name))
+    require(len(raw) % 512 == 0)
+    tf = tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+    tf.getmembers()
+    require(len(raw) >= tf.offset + 1024 and not any(raw[tf.offset:]))
+    return tf
+
+require(member(b"debian-binary") == b"2.0\n")
+with archive(b"control.tar.gz") as control:
+    require(control.getnames() == ["./control", "./md5sums"])
+    require(all(item.isfile() for item in control))
+    fields = BytesParser().parsebytes(control.extractfile("./control").read())
+    for key, value in (("Package", "droidspaces-turnip-icd"), ("Architecture", "arm64"),
+                       ("Version", expected), ("Provides", "vulkan-icd")):
+        require(fields.get_all(key) == [value])
+    sums = control.extractfile("./md5sums").read()
+
+with archive(b"data.tar.gz") as payload:
+    require(pos == len(data))
+    names = payload.getnames()
+    require(len(set(names)) == len(names))
+    deps = fields.get("Depends", "")
+    if deps:
+        require(all(re.fullmatch(r"[a-z0-9.+-]+ \(= [^()\s,]+\)", d) for d in deps.split(", ")))
+    require(names or deps)
+    lines = []
+    for item in payload:
+        require(item.name.startswith("./") and not item.name.startswith(".//") and ".." not in item.name.split("/"))
+        require(item.isfile() or item.issym())
+        if item.isfile():
+            content = payload.extractfile(item).read()
+            require(len(content) == item.size)
+            lines.append(f"{hashlib.md5(content).hexdigest()}  {item.name[2:]}\n")
+    require("".join(sorted(lines)).encode() == sums)
+
+if action == "check":
+    # Snapshot exactly the bytes just checked, without reopening last.deb.
+    if transfer:
+        Path(transfer).write_bytes(data)
+    sys.exit(0)
+
+require(action == "save")
+cache.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(dir=cache.parent, prefix=".cache.") as tmp:
+    staged = Path(tmp) / "last.deb"
+    staged_sum = Path(tmp) / "sha256"
+    previous_sum = Path(tmp) / "previous"
+    staged.write_bytes(data)
+    staged_sum.write_bytes(digest)
+    staged.chmod(0o644)
+    staged_sum.chmod(0o644)
+    # Publish the deb last. Readers reject mismatched pairs after interruption.
+    if sidecar.exists():
+        require(sidecar.is_file() and not sidecar.is_symlink())
+        os.link(sidecar, previous_sum)
+    os.replace(staged_sum, sidecar)
+    try:
+        os.replace(staged, cache)
+    except OSError:
+        if previous_sum.exists():
+            os.replace(previous_sum, sidecar)
+        else:
+            sidecar.unlink()
+        raise
+PY
+}
+
+legacy_compat_save_cache() {
+    legacy_compat_cache_transaction save "$2" "$1"
+}
+
+legacy_compat_cache_valid() {
+    legacy_compat_cache_transaction check "$1" "${2:-}" 2>/dev/null
+}
+
+legacy_compat_preserve_state_log() {
+    local src="$1" name="$2" state_dir tmp dst
+    [[ -f "$src" && ! -L "$src" ]] || return 1
+    state_dir="$(rooted_path /var/lib/droidspaces-turnip-icd)"
+    mkdir -p -- "$state_dir" || return 1
+    chmod 0755 "$state_dir" 2>/dev/null || true
+    dst="$state_dir/$name"
+    tmp="$(mktemp "$state_dir/.log.XXXXXXXX")" || return 1
+    if cp -- "$src" "$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$dst"; then
+        printf '%s' "$dst"
+        return 0
+    fi
+    rm -f -- "$tmp" || true
+    return 1
+}
+
+legacy_compat_rollback_install() {
+    local snap_root="$1" rollback_deb="$2" installed_version="$3"
+    local pkg_ok=true files_ok=true
+    if [[ -z "$installed_version" ]]; then
+        if legacy_compat_has_record; then
+            if ! DEBIAN_FRONTEND=noninteractive dpkg --remove droidspaces-turnip-icd >/dev/null 2>&1; then
+                if ! DEBIAN_FRONTEND=noninteractive dpkg --remove --force-all \
+                    droidspaces-turnip-icd >/dev/null 2>&1; then
+                    pkg_ok=false
+                fi
+            fi
+        fi
+    else
+        if [[ -n "$rollback_deb" && -f "$rollback_deb" ]]; then
+            if ! DEBIAN_FRONTEND=noninteractive dpkg -i -- "$rollback_deb" >/dev/null 2>&1; then
+                pkg_ok=false
+            fi
+        else
+            pkg_ok=false
+        fi
+    fi
+    legacy_compat_restore_paths "$snap_root/snap" || files_ok=false
+    if [[ -n "$installed_version" ]]; then
+        [[ "$(legacy_compat_installed_version 2>/dev/null)" == "$installed_version" ]] || pkg_ok=false
+    elif legacy_compat_is_installed; then
+        pkg_ok=false
+    fi
+    [[ "$pkg_ok" == true && "$files_ok" == true ]]
+}
+
+legacy_compat_fail_apply() {
+    local snap_root="$1" install_log="$2" installed_version="$3" rollback_deb="$4"
+    local zh="$5" en="$6"
+    local rollback_ok=true preserved_log=''
+    legacy_compat_rollback_install "$snap_root" "$rollback_deb" "$installed_version" || rollback_ok=false
+    preserved_log="$(legacy_compat_preserve_state_log "$install_log" last-install-failed.log 2>/dev/null || true)"
+    if [[ "$rollback_ok" == true ]]; then
+        zh+="，已回滚原驱动文件与软件包状态"
+        en+=". Rolled back driver files and package state"
+        if [[ -n "$preserved_log" ]]; then
+            rm -rf -- "$snap_root" || true
+            die "${zh}（日志：${preserved_log}）" "${en} (log: ${preserved_log})"
+        fi
+        printf '[install-mesa] %s\n' "$(msg \
+            "警告：无法复制兼容包安装日志，原日志保留于 ${install_log}。" \
+            "Warning: could not copy compatibility install log; original retained at ${install_log}.")" >&2
+        die "${zh}（日志：${install_log}）" "${en} (log: ${install_log})"
+    fi
+    printf '[install-mesa] %s\n' "$(msg \
+        "警告：droidspaces-turnip-icd 回滚恢复不完整，已保留快照目录 ${snap_root} 与日志 ${install_log}${preserved_log:+（副本：${preserved_log}）}。" \
+        "Warning: droidspaces-turnip-icd rollback was incomplete; retained snapshot ${snap_root} and log ${install_log}${preserved_log:+ (copy: ${preserved_log})}.")" >&2
+    die "${zh}；回滚不完整，请检查快照 ${snap_root}（日志：${install_log}）。" \
+        "${en}; rollback was incomplete, inspect snapshot ${snap_root} (log: ${install_log})."
+}
+
+legacy_compat_try_repair_cache_for_installed() {
+    local installed_version repair_dir ver_file deb_file repaired_version='' snapshot="${1:-}"
+    installed_version="$(legacy_compat_installed_version 2>/dev/null)" || return 1
+    [[ -n "$installed_version" ]] || return 1
+    legacy_compat_cache_valid "$installed_version" "$snapshot" && return 0
+    legacy_compat_require_tools || return 1
+    repair_dir="$(mktemp -d "${WORK_DIR:-/tmp}/compat-cache-repair.XXXXXXXX")" || return 1
+    ver_file="$repair_dir/version"
+    deb_file="$repair_dir/package.deb"
+    if ( legacy_compat_prepare_package >/dev/null 2>&1 && \
+         printf '%s\n' "$LEGACY_COMPAT_VERSION" > "$ver_file" && \
+         cp -- "$LEGACY_COMPAT_DEB" "$deb_file" ) >/dev/null 2>&1; then
+        IFS= read -r repaired_version < "$ver_file" || repaired_version=''
+        if [[ "$repaired_version" == "$installed_version" ]] && \
+            legacy_compat_save_cache "$deb_file" "$installed_version" && \
+            legacy_compat_cache_valid "$installed_version" "$snapshot"; then
+            rm -rf -- "$repair_dir" || true
+            return 0
+        fi
+    fi
+    rm -rf -- "$repair_dir" || true
+    return 1
+}
+
+legacy_compat_apply() {
+    local mode="${1:-install}" root
+    legacy_compat_require_tools
+    root="$(system_root)"
+    local -a providers=() external=()
+    mapfile -t providers < <(legacy_compat_query_providers || true)
+    local provider
+    for provider in "${providers[@]}"; do
+        [[ "$provider" == droidspaces-turnip-icd ]] || external+=("$provider")
+    done
+    if ((${#external[@]} > 0)); then
+        log "已有满足 vulkan-icd 的软件包：${external[*]}，无需安装兼容包。" \
+            "vulkan-icd is already provided by: ${external[*]}; no compatibility package needed."
+        return 0
+    fi
+    if [[ "$mode" == sync ]] && ! legacy_compat_is_installed; then
+        return 0
+    fi
+
+    legacy_compat_prepare_package
+    local installed_version=''
+    if installed_version="$(legacy_compat_installed_version 2>/dev/null || true)" && [[ -n "$installed_version" ]]; then
+        if [[ "$installed_version" == "$LEGACY_COMPAT_VERSION" ]]; then
+            local all_present=true
+            local p
+            for p in "${LEGACY_COMPAT_PAYLOAD[@]}"; do
+                [[ -e "$p" || -L "$p" ]] || all_present=false
+            done
+            if [[ "$all_present" == true ]]; then
+                if legacy_compat_cache_valid "$LEGACY_COMPAT_VERSION"; then
+                    log "droidspaces-turnip-icd 已是所需版本（$LEGACY_COMPAT_VERSION），未重复安装。" \
+                        "droidspaces-turnip-icd is already at the required version ($LEGACY_COMPAT_VERSION); not reinstalling."
+                    return 0
+                fi
+                if legacy_compat_save_cache "$LEGACY_COMPAT_DEB" "$LEGACY_COMPAT_VERSION"; then
+                    log "droidspaces-turnip-icd 已是所需版本（$LEGACY_COMPAT_VERSION），已修复回滚缓存。" \
+                        "droidspaces-turnip-icd is already at the required version ($LEGACY_COMPAT_VERSION); repaired rollback cache."
+                    return 0
+                fi
+                die "droidspaces-turnip-icd 已是所需版本，但无法修复回滚缓存。" \
+                    "droidspaces-turnip-icd is at the required version, but the rollback cache could not be repaired."
+            fi
+        fi
+    fi
+
+    local state_dir
+    state_dir="$(rooted_path /var/lib/droidspaces-turnip-icd)"
+    mkdir -p -- "$state_dir" || die \
+        "无法创建兼容包状态目录。" "Unable to create the compatibility package state directory."
+    chmod 0755 "$state_dir" 2>/dev/null || true
+    local snap_root
+    snap_root="$(mktemp -d "$state_dir/.apply.XXXXXXXX")" || die \
+        "无法创建兼容包回滚快照目录。" "Unable to create compatibility rollback snapshot directory."
+    local -a snapshot_paths=()
+    local p
+    for p in "${LEGACY_TURNIP_ICD}" "${LEGACY_TURNIP_LIB}" "${LEGACY_TURNIP_LIB_REAL}" "${LEGACY_COMPAT_PAYLOAD[@]}"; do
+        [[ -n "$p" ]] && snapshot_paths+=("$p")
+    done
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && snapshot_paths+=("$p")
+    done < <(legacy_compat_current_state_paths || true)
+    if ! legacy_compat_snapshot_paths "$snap_root/snap" "${snapshot_paths[@]}"; then
+        rm -rf -- "$snap_root" || true
+        die "无法快照现有 Turnip 兼容包文件。" "Failed to snapshot existing Turnip compatibility files."
+    fi
+    local rollback_deb=''
+    if [[ -n "$installed_version" ]]; then
+        rollback_deb="$snap_root/previous.deb"
+        if ! legacy_compat_cache_valid "$installed_version" "$rollback_deb"; then
+            rm -rf -- "$snap_root" || true
+            die "已安装的 droidspaces-turnip-icd（${installed_version}）缺少有效回滚缓存，拒绝更新；请先修复缓存或重新安装兼容包。" \
+                "Installed droidspaces-turnip-icd (${installed_version}) has no valid rollback cache; refusing to update until the cache is repaired or the package is reinstalled."
+        fi
+    fi
+
+    local install_log="$snap_root/dpkg.log"
+    if ! DEBIAN_FRONTEND=noninteractive dpkg -i -- "$LEGACY_COMPAT_DEB" >"$install_log" 2>&1; then
+        legacy_compat_fail_apply "$snap_root" "$install_log" "$installed_version" "$rollback_deb" \
+            "安装 droidspaces-turnip-icd 失败" \
+            "Failed to install droidspaces-turnip-icd"
+    fi
+    local check_version
+    check_version="$(legacy_compat_installed_version 2>/dev/null || true)"
+    if [[ "$check_version" != "$LEGACY_COMPAT_VERSION" ]]; then
+        legacy_compat_fail_apply "$snap_root" "$install_log" "$installed_version" "$rollback_deb" \
+            "droidspaces-turnip-icd 安装后包状态验证失败" \
+            "Post-install verification of droidspaces-turnip-icd failed"
+    fi
+    if ! legacy_compat_save_cache "$LEGACY_COMPAT_DEB" "$LEGACY_COMPAT_VERSION"; then
+        legacy_compat_fail_apply "$snap_root" "$install_log" "$installed_version" "$rollback_deb" \
+            "无法保存 droidspaces-turnip-icd 回滚缓存" \
+            "Failed to save the droidspaces-turnip-icd rollback cache"
+    fi
+    rm -rf -- "$snap_root" || true
+    log "已安装/更新 droidspaces-turnip-icd ${LEGACY_COMPAT_VERSION}（Provides: vulkan-icd；依赖：${LEGACY_COMPAT_DEPS:-none}）。" \
+        "Installed/updated droidspaces-turnip-icd ${LEGACY_COMPAT_VERSION} (Provides: vulkan-icd; depends: ${LEGACY_COMPAT_DEPS:-none})."
+}
+
+legacy_compat_remove_package() {
+    local force="${1:-false}"
+    legacy_compat_require_tools
+    if ! legacy_compat_is_installed; then
+        log "droidspaces-turnip-icd 未安装。" "droidspaces-turnip-icd is not installed."
+        return 0
+    fi
+    if [[ "$force" != true ]]; then
+        command -v apt-get >/dev/null 2>&1 || die \
+            "缺少 apt-get，无法验证依赖后卸载兼容包。" \
+            "apt-get is required to verify reverse dependencies before removing the compatibility package."
+        local simulation
+        if ! simulation="$(LC_ALL=C apt-get -s remove --purge droidspaces-turnip-icd 2>&1)"; then
+            die "无法通过 apt-get 模拟卸载 droidspaces-turnip-icd；拒绝卸载。" \
+                "Unable to simulate removal of droidspaces-turnip-icd via apt-get; refusing to uninstall."
+        fi
+        local -a collateral=()
+        local line action package
+        while IFS= read -r line; do
+            case "$line" in
+                Remv\ *|Purg\ *)
+                    action="${line%% *}"
+                    package="${line#* }"
+                    package="${package%% *}"
+                    [[ "${package%:arm64}" == droidspaces-turnip-icd ]] || collateral+=("$package")
+                    ;;
+            esac
+        done <<< "$simulation"
+        if ((${#collateral[@]} > 0)); then
+            die "卸载 droidspaces-turnip-icd 需要同时移除依赖应用（${collateral[*]}）；已拒绝，未移除任何应用。" \
+                "Removing droidspaces-turnip-icd would also remove dependent packages (${collateral[*]}); refused without removing any application."
+        fi
+    fi
+
+    local state_dir
+    state_dir="$(rooted_path /var/lib/droidspaces-turnip-icd)"
+    mkdir -p -- "$state_dir" || die \
+        "无法访问兼容包状态目录。" "Unable to access the compatibility package state directory."
+    chmod 0755 "$state_dir" 2>/dev/null || true
+    local snap_root
+    snap_root="$(mktemp -d "$state_dir/.remove.XXXXXXXX")" || die \
+        "无法创建兼容包卸载快照。" "Unable to create compatibility removal snapshot."
+    local -a snapshot_paths=()
+    local p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && snapshot_paths+=("$p")
+    done < <(legacy_compat_current_state_paths || true)
+    mapfile -t snapshot_paths < <(printf '%s\n' "${snapshot_paths[@]}" | awk 'NF && !seen[$0]++')
+    local rollback_deb="$snap_root/previous.deb"
+    if ! legacy_compat_try_repair_cache_for_installed "$rollback_deb"; then
+        rm -rf -- "$snap_root" || true
+        die "无法准备有效的兼容包回滚缓存，拒绝卸载。" "Cannot prepare a valid compatibility rollback package. Refusing removal."
+    fi
+    ((${#snapshot_paths[@]} > 0)) && {
+        legacy_compat_snapshot_paths "$snap_root/snap" "${snapshot_paths[@]}" || die \
+            "无法快照兼容包文件。" "Failed to snapshot compatibility package files."
+    }
+    if ! DEBIAN_FRONTEND=noninteractive dpkg --remove droidspaces-turnip-icd >"$snap_root/dpkg.log" 2>&1; then
+        local rollback_ok=true preserved_log=''
+        if [[ -f "$snap_root/snap/state.json" ]]; then
+            legacy_compat_restore_paths "$snap_root/snap" || rollback_ok=false
+        fi
+        if [[ -n "$rollback_deb" && -f "$rollback_deb" ]]; then
+            DEBIAN_FRONTEND=noninteractive dpkg -i -- "$rollback_deb" >/dev/null 2>&1 || rollback_ok=false
+        fi
+        preserved_log="$(legacy_compat_preserve_state_log "$snap_root/dpkg.log" last-remove-failed.log 2>/dev/null || true)"
+        if [[ "$rollback_ok" == true ]]; then
+            rm -rf -- "$snap_root" || true
+            die "卸载 droidspaces-turnip-icd 失败，已回滚（日志：${preserved_log:-$snap_root/dpkg.log}）。" \
+                "Failed to remove droidspaces-turnip-icd; rolled back (log: ${preserved_log:-$snap_root/dpkg.log})."
+        fi
+        printf '[install-mesa] %s\n' "$(msg \
+            "警告：droidspaces-turnip-icd 卸载回滚不完整，已保留快照 ${snap_root} 与日志 ${snap_root}/dpkg.log${preserved_log:+（副本：${preserved_log}）}。" \
+            "Warning: droidspaces-turnip-icd removal rollback was incomplete; retained snapshot ${snap_root} and log ${snap_root}/dpkg.log${preserved_log:+ (copy: ${preserved_log})}.")" >&2
+        die "卸载 droidspaces-turnip-icd 失败且回滚不完整，请检查快照 ${snap_root}（日志：${snap_root}/dpkg.log）。" \
+            "Failed to remove droidspaces-turnip-icd and rollback was incomplete; inspect snapshot ${snap_root} (log: ${snap_root}/dpkg.log)."
+    fi
+    rm -rf -- "$(rooted_path /var/lib/droidspaces-turnip-icd)" || true
+    rm -rf -- "$snap_root" || true
+    log "已卸载 droidspaces-turnip-icd。" "Removed droidspaces-turnip-icd."
+}
+
+legacy_compat_prepare_update() {
+    LEGACY_COMPAT_ROLLBACK_ACTIVE=false
+    LEGACY_COMPAT_ROLLBACK_DIR=""
+    legacy_compat_is_installed || return 0
+    legacy_compat_require_tools
+    legacy_compat_detect_turnip || die "现有 Turnip 驱动状态异常：$LEGACY_TURNIP_ERROR" \
+        "Existing Turnip driver state is invalid: $LEGACY_TURNIP_ERROR"
+    if [[ -n "${WORK_DIR:-}" && -f "$WORK_DIR/archive.list" ]]; then
+        grep -Eq '(^|/)vulkan/icd\.d/freedreno_icd[^/]*\.json$' "$WORK_DIR/archive.list" && \
+            grep -Eq '(^|/)libvulkan_freedreno\.so([.0-9]*)?$' "$WORK_DIR/archive.list" || die \
+                "待安装归档不包含完整的 Turnip ICD 与驱动库，拒绝破坏现有 droidspaces-turnip-icd 兼容包。" \
+                "The archive lacks a complete Turnip ICD and driver library; refusing to break the existing droidspaces-turnip-icd package."
+    fi
+    local dir="$WORK_DIR/legacy-compat-rollback"
+    mkdir -p -- "$dir" || return 1
+    local -a paths=("$LEGACY_TURNIP_ICD" "$LEGACY_TURNIP_LIB" "$LEGACY_TURNIP_LIB_REAL")
+    local p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && paths+=("$p")
+    done < <(legacy_compat_current_state_paths || true)
+    mapfile -t paths < <(printf '%s\n' "${paths[@]}" | awk 'NF && !seen[$0]++')
+    legacy_compat_snapshot_paths "$dir/snap" "${paths[@]}" || return 1
+    legacy_compat_try_repair_cache_for_installed "$dir/previous.deb" || return 1
+    LEGACY_COMPAT_ROLLBACK_DIR="$dir"
+    LEGACY_COMPAT_ROLLBACK_ACTIVE=true
+}
+
+legacy_compat_rollback_update() {
+    [[ "${LEGACY_COMPAT_ROLLBACK_ACTIVE:-false}" == true ]] || return 0
+    local dir="$LEGACY_COMPAT_ROLLBACK_DIR" rollback_ok=true
+    DEBIAN_FRONTEND=noninteractive dpkg -i -- "$dir/previous.deb" >/dev/null 2>&1 || rollback_ok=false
+    legacy_compat_restore_paths "$dir/snap" || rollback_ok=false
+    rm -rf -- "$dir" || true
+    LEGACY_COMPAT_ROLLBACK_ACTIVE=false
+    LEGACY_COMPAT_ROLLBACK_DIR=""
+    [[ "$rollback_ok" == true ]]
+}
+
+legacy_compat_sync_after_mesa_change() {
+    [[ "${LEGACY_COMPAT_ROLLBACK_ACTIVE:-false}" == true ]] || return 0
+    if ! ( legacy_compat_apply sync ); then
+        legacy_compat_rollback_update || die \
+            "旧版 droidspaces-turnip-icd 同步失败且回滚不完整。" \
+            "Legacy droidspaces-turnip-icd sync failed and rollback was incomplete."
+        die "旧版 droidspaces-turnip-icd 同步失败。" \
+            "Failed to synchronize legacy droidspaces-turnip-icd."
+    fi
+    rm -rf -- "$LEGACY_COMPAT_ROLLBACK_DIR" || true
+    LEGACY_COMPAT_ROLLBACK_ACTIVE=false
+    LEGACY_COMPAT_ROLLBACK_DIR=""
+}
+
+legacy_compat_prepare_uninstall_restore() {
+    LEGACY_COMPAT_UNINSTALL_ACTIVE=false
+    LEGACY_COMPAT_UNINSTALL_DIR=""
+    legacy_compat_is_installed || return 0
+    legacy_compat_require_tools
+    local dir
+    dir="$(mktemp -d "${WORK_DIR:-/tmp}/legacy-compat-uninstall.XXXXXXXX")" || return 1
+    local -a paths=()
+    local p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && paths+=("$p")
+    done < <(legacy_compat_current_state_paths || true)
+    if ((${#paths[@]} > 0)); then
+        legacy_compat_snapshot_paths "$dir/snap" "${paths[@]}" || return 1
+    fi
+    legacy_compat_try_repair_cache_for_installed "$dir/previous.deb" || return 1
+    LEGACY_COMPAT_UNINSTALL_DIR="$dir"
+    LEGACY_COMPAT_UNINSTALL_ACTIVE=true
+}
+
+legacy_compat_restore_after_uninstall() {
+    [[ "${LEGACY_COMPAT_UNINSTALL_ACTIVE:-false}" == true ]] || return 0
+    local dir="$LEGACY_COMPAT_UNINSTALL_DIR"
+    if [[ -f "$dir/snap/state.json" ]]; then
+        legacy_compat_restore_paths "$dir/snap" || true
+    fi
+    if [[ -f "$dir/previous.deb" ]]; then
+        DEBIAN_FRONTEND=noninteractive dpkg -i -- "$dir/previous.deb" >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "$dir" || true
+    LEGACY_COMPAT_UNINSTALL_ACTIVE=false
+    LEGACY_COMPAT_UNINSTALL_DIR=""
+}
+
+auto_register_adreno_manifest() {
+    local version="${1:-system}"
+    declare -F gpu_cfg_manifest_dir >/dev/null 2>&1 || return 0
+    local manifest_dir policy_file selected_file adreno_active=false
+    manifest_dir="$(gpu_cfg_manifest_dir)"
+    policy_file="$(gpu_cfg_policy_file)"
+    selected_file="$(gpu_cfg_selected_file)"
+    if [[ -f "$policy_file" && ! -L "$policy_file" ]] && gpu_read_policy "$policy_file"; then
+        if [[ "${GPU_POLICY[MODE]}" == manual && ( "${GPU_POLICY[DRIVER_ID]:-}" == adreno || "${GPU_POLICY[PROVIDER]:-}" == adreno ) ]]; then
+            adreno_active=true
+        fi
+    fi
+    if [[ -f "$selected_file" && ! -L "$selected_file" ]] && gpu_read_selected "$selected_file"; then
+        [[ "${GPU_SELECTED[PROVIDER]}" != adreno ]] || adreno_active=true
+    fi
+    if [[ -w "$manifest_dir" || ( ! -e "$manifest_dir" && -w "$(dirname -- "$manifest_dir")" ) || "$EUID" -eq 0 ]]; then
+        if [[ "$adreno_active" == true ]]; then
+            register_system_manifest adreno "$version"
+        else
+            ( register_system_manifest adreno "$version" ) || true
+        fi
+    elif [[ "$adreno_active" == true ]]; then
+        die "Adreno 驱动处于激活状态，但无法写入清单目录 ${manifest_dir} 以同步版本。" \
+            "Adreno driver is active, but manifest directory ${manifest_dir} is not writable to sync version."
+    fi
 }
 
 main() {
     detect_language
     parse_arguments "$@"
+    local install_mode
+    if ! install_mode="$(get_install_mode)"; then
+        die "GPU 安装模式标记损坏或不可读（/etc/droidspaces/gpu-install-mode）。" \
+            "GPU install-mode marker is corrupt or unreadable (/etc/droidspaces/gpu-install-mode)."
+    fi
+    case "$MALI_ACTION" in
+        install)
+            if [[ "$MALI_PROVIDER" == adreno ]]; then
+                [[ "$install_mode" == universal ]] || die \
+                    "--install-adreno 仅用于通用镜像；旧版覆盖安装镜像请使用 install-mesa --1。" \
+                    "--install-adreno is only for universal images; use install-mesa --1 on legacy overlay images."
+                [[ "$INSTALL_SCOPE" != media ]] || die \
+                    "不能同时使用 --install-adreno 与 --media-only；请单独运行 --media-only 更新媒体驱动。" \
+                    "Do not combine --install-adreno with --media-only; run --media-only separately to update the media driver."
+            fi
+            install_mali_driver "$@"
+            return 0
+            ;;
+        uninstall)
+            if [[ "$MALI_PROVIDER" == adreno ]]; then
+                [[ "$install_mode" == universal ]] || die \
+                    "--uninstall-adreno 仅用于通用镜像；旧版覆盖安装镜像请使用 install-mesa --uninstall。" \
+                    "--uninstall-adreno is only for universal images; use install-mesa --uninstall on legacy overlay images."
+                if [[ "$INSTALL_SCOPE" != mesa ]]; then
+                    detect_target
+                fi
+            fi
+            uninstall_mali_driver "$@"
+            return 0
+            ;;
+        register-adreno)
+            if [[ "$install_mode" == universal ]]; then
+                die "通用镜像的 Adreno 驱动位于隔离前缀，请使用 --install-adreno；禁止注册 /usr 系统 Adreno 清单。" \
+                    "Universal image Adreno drivers live in an isolated prefix; use --install-adreno and do not register a /usr system Adreno manifest."
+            fi
+            register_system_manifest adreno "${MALI_DRIVER_VERSION:-system}" "$@"
+            return 0
+            ;;
+        register-software)
+            register_system_manifest software "${MALI_DRIVER_VERSION:-system}" "$@"
+            return 0
+            ;;
+        install-turnip-icd-compat)
+            if [[ "$install_mode" == universal ]]; then
+                die "通用镜像由 APT 管理官方 Mesa 与 vulkan-icd，不需要旧版 droidspaces-turnip-icd。" \
+                    "Universal images manage official Mesa and vulkan-icd with APT; legacy droidspaces-turnip-icd is not needed."
+            fi
+            detect_target
+            [[ "$PACKAGE_MANAGER" == apt ]] || die \
+                "droidspaces-turnip-icd 兼容包仅支持 Debian/Ubuntu APT 系统。" \
+                "droidspaces-turnip-icd compatibility packaging supports Debian/Ubuntu APT systems only."
+            if ! run_as_system_root_allowed; then
+                require_root "$@"
+            fi
+            ensure_work_dir
+            legacy_compat_apply install
+            return 0
+            ;;
+        uninstall-turnip-icd-compat)
+            if [[ "$install_mode" == universal ]]; then
+                die "通用镜像由 APT 管理官方 Mesa 与 vulkan-icd，不使用旧版 droidspaces-turnip-icd。" \
+                    "Universal images manage official Mesa and vulkan-icd with APT and do not use legacy droidspaces-turnip-icd."
+            fi
+            detect_target
+            [[ "$PACKAGE_MANAGER" == apt ]] || die \
+                "droidspaces-turnip-icd 兼容包仅支持 Debian/Ubuntu APT 系统。" \
+                "droidspaces-turnip-icd compatibility packaging supports Debian/Ubuntu APT systems only."
+            if ! run_as_system_root_allowed; then
+                require_root "$@"
+            fi
+            ensure_work_dir
+            legacy_compat_remove_package false
+            return 0
+            ;;
+    esac
+
+    # Universal image: route legacy Mesa install/update/uninstall entry points
+    # to the isolated Adreno driver. Media-only operations keep the existing
+    # independent media driver path.
+    if [[ "$install_mode" == universal && "$INSTALL_SCOPE" != media ]]; then
+        if [[ "$UNINSTALL" == true ]]; then
+            if [[ "$INSTALL_SCOPE" != mesa ]]; then
+                detect_target
+            fi
+            MALI_PROVIDER=adreno
+            uninstall_mali_driver "$@"
+            return 0
+        fi
+        if [[ "$CHOOSE_VERSION" == true && "$INSTALL_SCOPE" == media ]]; then
+            die '版本选择只能用于安装 Mesa。' 'Version selection only applies when installing Mesa.'
+        fi
+        MALI_PROVIDER=adreno
+        install_mali_driver "$@"
+        return 0
+    fi
+
     detect_target
     check_architecture
-    require_root "$@"
+    if ! run_as_system_root_allowed; then
+        require_root "$@"
+    fi
     ds_operation_begin mesa
     ds_operation_snapshot_installer_config
     if [[ "$CHOOSE_VERSION" == true && ( "$INSTALL_SCOPE" == media || "$UNINSTALL" == true ) ]]; then
@@ -2162,8 +6400,26 @@ main() {
             uninstall_media_driver
             return
         fi
+        if [[ "$PACKAGE_MANAGER" == apt ]]; then
+            ensure_work_dir
+            legacy_compat_prepare_uninstall_restore || die \
+                "无法为 droidspaces-turnip-icd 准备卸载回滚快照。" \
+                "Unable to prepare a removal rollback snapshot for droidspaces-turnip-icd."
+            if [[ "${LEGACY_COMPAT_UNINSTALL_ACTIVE:-false}" == true ]]; then
+                if ! ( legacy_compat_remove_package true ); then
+                    legacy_compat_restore_after_uninstall || true
+                    die "无法在恢复发行版 Mesa 前移除 droidspaces-turnip-icd，已回滚。" \
+                        "Unable to remove droidspaces-turnip-icd before restoring distribution Mesa; rolled back."
+                fi
+            fi
+        fi
         [[ "$INSTALL_SCOPE" != mesa ]] || preserve_media
         uninstall_mesa
+        if [[ "${LEGACY_COMPAT_UNINSTALL_ACTIVE:-false}" == true ]]; then
+            rm -rf -- "$LEGACY_COMPAT_UNINSTALL_DIR" || true
+            LEGACY_COMPAT_UNINSTALL_ACTIVE=false
+            LEGACY_COMPAT_UNINSTALL_DIR=""
+        fi
         if [[ "$INSTALL_SCOPE" == all ]]; then
             uninstall_media_driver
         fi

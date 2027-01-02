@@ -83,6 +83,17 @@ jobs:
           grep -q '^write_pacman_hold_block() {' "$source_dir/lib/anland-common.sh"
           grep -q '^remove_pacman_hold_entries() {' "$source_dir/lib/anland-common.sh"
 
+      - name: 发布前运行 GPU/TUI 离线回归测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/package-tui.sh
+          for script_path in scripts/tui/*.sh scripts/tui/lib/*.sh; do
+            bash -n "$script_path"
+          done
+          python3 -B scripts/tests/test-gpu-coexistence.py
+          python3 -B scripts/tests/test-gpu-three-driver.py
+
       - name: 准备压缩包、引导器与发布清单
         id: assets
         shell: bash
