@@ -539,7 +539,7 @@ def test_lifecycle_and_rollback() -> None:
         make_adreno_tarball(archive1)
         install_adreno(tmp, env, archive1, "25.0.0")
         install_lfdevs(tmp, env, "pr153-v1")
-        install_alhkxsj(tmp, env, "v1")
+        install_alhkxsj(tmp, env, "1.0")
         run_cmd(["bash", str(GPU_CLI), "--set-profile", "adreno", "kgsl"], env)
 
         selected = Path(env["DROIDSPACES_GPU_SELECTED_FILE"])
@@ -1626,17 +1626,17 @@ def test_same_version_payload_immutability() -> None:
         # Alhkxsj dual package: same-version GL-only content change must be rejected.
         vk1 = tmp / "al-same-vk.deb"
         gl1 = tmp / "al-same-gl.deb"
-        make_alhkxsj_debs(vk1, gl1, version="v1")
+        make_alhkxsj_debs(vk1, gl1, version="1.0")
         run_cmd([
             "bash", str(INSTALL_MESA), "--install-mali", "mali-alhkxsj",
-            "--debs", str(vk1), str(gl1), "--driver-version", "v1", "--allow-unverified-elf",
+            "--debs", str(vk1), str(gl1), "--driver-version", "1.0", "--allow-unverified-elf",
         ], env)
         al_manifest = tmp / "usr/share/droidspaces/gpu/mali-alhkxsj.manifest"
-        al_prefix = tmp / "opt/droidspaces/gpu/mali-alhkxsj/v1"
+        al_prefix = tmp / "opt/droidspaces/gpu/mali-alhkxsj/1.0"
         al_mf_before = al_manifest.read_bytes()
         al_tree = tree_digest(al_prefix)
         gl_changed = tmp / "al-same-gl-changed.deb"
-        make_deb(gl_changed, "panfrost-zink-gl", "v1", "arm64", {
+        make_deb(gl_changed, "panfrost-zink-gl", "1.0", "arm64", {
             "usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0": ELF_AARCH64_NOVK,
             "usr/lib/aarch64-linux-gnu/dri/zink_dri.so": ELF_AARCH64_NOVK + b"Z",
             "usr/lib/aarch64-linux-gnu/dri/panfrost_dri.so": ELF_AARCH64_NOVK,
@@ -1645,7 +1645,7 @@ def test_same_version_payload_immutability() -> None:
         })
         res = run_cmd([
             "bash", str(INSTALL_MESA), "--install-mali", "mali-alhkxsj",
-            "--debs", str(vk1), str(gl_changed), "--driver-version", "v1", "--allow-unverified-elf",
+            "--debs", str(vk1), str(gl_changed), "--driver-version", "1.0", "--allow-unverified-elf",
         ], env, check=False)
         assert res.returncode != 0, "same-version Alhkxsj GL-only overwrite must be rejected"
         assert al_manifest.read_bytes() == al_mf_before

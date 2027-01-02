@@ -217,7 +217,12 @@ esac
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
+    try:
+        return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
+    except subprocess.CalledProcessError as exc:
+        if hasattr(exc, "add_note"):
+            exc.add_note(f"stdout: {exc.stdout}\nstderr: {exc.stderr}")
+        raise
 
 
 def compile_mock_gl_vk_libs(lib_dir: Path, state_dir: Path) -> Path:

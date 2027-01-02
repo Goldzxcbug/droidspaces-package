@@ -63,7 +63,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: distribute-mesa-for-android-container
+  group: ${{ github.ref == 'refs/heads/main' && 'distribute-mesa-for-android-container' || format('verify-mesa-{0}', github.ref) }}
   cancel-in-progress: false
 
 env:
@@ -79,6 +79,8 @@ env:
 
 jobs:
   resolve:
+    permissions:
+      contents: read
     name: 解析高通 Adreno 上游 Release
     if: ${{ inputs.distribute_qualcomm }}
     runs-on: ubuntu-26.04
@@ -102,11 +104,11 @@ jobs:
           bash -n scripts/tui/install-mesa.sh
           bash -n scripts/tui/droidspaces-tui.sh
 
-      - name: 要求从 main 分支触发
+      - name: 检查分支（verify/ 仅验证）
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_NAME" != main ]]; then
-            echo "此工作流必须从 main 分支触发。" >&2
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/heads/verify/* ]]; then
+            echo "只允许 main 和 verify/ 分支。" >&2
             exit 1
           fi
 
@@ -212,6 +214,8 @@ jobs:
           retention-days: 1
 
   build-debian-bookworm:
+    permissions:
+      contents: read
     name: 构建高通 Adreno (lfdevs) Debian 12
     needs: resolve
     if: ${{ inputs.distribute_qualcomm && !inputs.skip_debian12_build }}
@@ -359,6 +363,8 @@ jobs:
           retention-days: 1
 
   build-mali-lfdevs:
+    permissions:
+      contents: read
     name: 构建天玑 Mali (lfdevs) Debian 13
     if: ${{ inputs.distribute_mali_kbase }}
     runs-on: ubuntu-24.04-arm
@@ -535,6 +541,8 @@ jobs:
           retention-days: 1
 
   build-mali-alhkxsj:
+    permissions:
+      contents: read
     name: 构建天玑 Mali (Alhkxsj) Debian 13
     if: ${{ inputs.distribute_mali_kbase }}
     runs-on: ubuntu-24.04-arm
@@ -877,7 +885,7 @@ jobs:
           retention-days: 1
 
   distribute:
-    name: 统一发布 GPU Mesa 滚动 Release
+    name: 校验 GPU Mesa 产物（仅 main 发布）
     needs:
       - resolve
       - build-debian-bookworm
@@ -909,8 +917,8 @@ jobs:
             echo "错误：distribute_qualcomm 与 distribute_mali_kbase 不能同时为 false，至少需启用一项。" >&2
             exit 1
           fi
-          if [[ "$GITHUB_REF_NAME" != main ]]; then
-            echo "此工作流必须从 main 分支触发。" >&2
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/heads/verify/* ]]; then
+            echo "只允许 main 和 verify/ 分支。" >&2
             exit 1
           fi
           bash -n scripts/render-standalone-installer.sh
@@ -1613,7 +1621,17 @@ jobs:
           echo "alhkxsj_ver=$vk_ver" >> "$GITHUB_OUTPUT"
           echo "已准备 $(find "$asset_dir" -maxdepth 1 -type f | wc -l) 个天玑 Mali 分发附件与清单。"
 
+      - name: 留存 Mali 驱动与校验清单
+        if: ${{ startsWith(github.ref, 'refs/heads/verify/') && inputs.distribute_mali_kbase }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: verified-mali-debian13
+          path: ${{ steps.mali_assets.outputs.asset_dir }}
+          if-no-files-found: error
+          retention-days: 7
+
       - name: 确保滚动标签存在
+        if: ${{ github.ref == 'refs/heads/main' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1631,6 +1649,7 @@ jobs:
           fi
 
       - name: 更新 GitHub 统一滚动发布
+        if: ${{ github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ github.token }}
           DISTRIBUTE_QUALCOMM: ${{ inputs.distribute_qualcomm }}
@@ -1859,7 +1878,7 @@ jobs:
             --latest=false
 
       - name: 同步到 CNB
-        if: ${{ inputs.publish_cnb }}
+        if: ${{ github.ref == 'refs/heads/main' && inputs.publish_cnb }}
         env:
           GH_TOKEN: ${{ github.token }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
